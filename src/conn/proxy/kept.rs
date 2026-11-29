@@ -7,14 +7,11 @@
 
 use std::{
     fmt,
-    pin::Pin,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
-    task::{Context, Poll, Waker},
     time::Duration,
 };
 
 use http::Uri;
-use tokio::io::{AsyncRead, ReadBuf};
 use tower::Service;
 use wreq_proto::rt::{Executor as _, Timer as _};
 
@@ -85,19 +82,92 @@ impl ProxyConnection {
         if kept.proxy != *proxy || kept.authority != authority {
             return None;
         }
-        let mut stream = held(kept).take()?;
-        let mut byte = [0; 1];
-        let mut buf = ReadBuf::new(&mut byte);
-        let mut cx = Context::from_waker(Waker::noop());
-        match Pin::new(&mut stream).poll_read(&mut cx, &mut buf) {
-            Poll::Pending => Some(stream),
-            Poll::Ready(_) => None,
-        }
+        let stream = held(kept).take()?;
+        idle(&stream).then_some(stream)
     }
+}
+
+// VIPER-PATCH(kept-407-liveness): a connection reused for the retry must be
+// open with nothing unread, as a browser checks a socket before it reuses
+// it; the socket itself is asked (`recv` with `MSG_PEEK`), not the runtime's
+// cached readiness, which lags a close the reactor has not seen yet.
+/// Whether `stream` is still open with no byte unread: no plaintext held in
+/// its TLS layer, and a peek of its socket finds neither the end of the
+/// stream nor a byte, only that a read would block.
+#[cfg(feature = "tokio-rt")]
+fn idle(stream: &ProxyStream) -> bool {
+    use std::mem::MaybeUninit;
+
+    if let MaybeHttpsStream::Https(tls) = stream
+        && tls.ssl().pending() > 0
+    {
+        return false;
+    }
+    let mut byte = [MaybeUninit::uninit(); 1];
+    let peeked = socket2::SockRef::from(stream.as_ref()).peek(&mut byte);
+    matches!(peeked, Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+}
+
+// VIPER-PATCH(kept-407-liveness): without tokio's sockets, the stream is
+// reused as before the check.
+#[cfg(not(feature = "tokio-rt"))]
+fn idle(_stream: &ProxyStream) -> bool {
+    true
 }
 
 impl fmt::Debug for ProxyConnection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("ProxyConnection")
+    }
+}
+
+// VIPER-PATCH(kept-407-liveness): the check reads the socket, not the
+// runtime's readiness.
+#[cfg(all(test, feature = "tokio-rt"))]
+mod tests {
+    use std::{
+        io::Write,
+        net::{Shutdown, TcpListener},
+        time::Duration,
+    };
+
+    use tokio::{io::AsyncReadExt, net::TcpStream};
+
+    use super::{MaybeHttpsStream, idle};
+
+    /// A client stream and its peer, the client's readiness cleared by a
+    /// short read, as after a 407.
+    async fn read_once() -> (MaybeHttpsStream<TcpStream>, std::net::TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.write_all(b"407").unwrap();
+        let mut buf = [0; 64];
+        assert_eq!(client.read(&mut buf).await.unwrap(), 3);
+        (MaybeHttpsStream::Http(client), peer)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_open_quiet_connection_is_idle() {
+        let (client, _peer) = read_once().await;
+        assert!(idle(&client));
+    }
+
+    // The close reaches the socket while the runtime's reactor does not run
+    // (a blocking sleep on its only thread), so only a peek sees it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_close_the_reactor_has_not_seen_is_not_idle() {
+        let (client, peer) = read_once().await;
+        peer.shutdown(Shutdown::Both).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!idle(&client));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_byte_after_the_answer_is_not_idle() {
+        let (client, mut peer) = read_once().await;
+        peer.write_all(b"X").unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!idle(&client));
     }
 }
