@@ -86,6 +86,9 @@ entry takes `wreq-proto` from the branch `viper/wreq-proto-0.2.6`.
 | `h2-proxy-profile` | the HTTP/2 connection to a proxy that selected `h2` opens with the client's HTTP/2 options (`ClientBuilder::http2_options`: SETTINGS and their order, the connection window, the HEADERS priority and pseudo-header order), as its connections to origins do, instead of wreq-proto's defaults | none | fork: `tests/viper_h2_proxy.rs`; Viper: `viper-net::proxy_auth_retry an_http2_tunnels_retry_is_a_new_stream_of_a_connection_opened_as_chromes` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `h2-proxy-addresses` | each tunnel over a shared HTTP/2 proxy connection gives that connection's socket addresses through `Connected`, so `Conn::addresses` and a response's `remote_addr` read the proxy's socket as through an HTTP/1.1 tunnel, never the proxy's ALPN | `adr:net-source-port-h2-proxy` | fork: `tests/viper_h2_proxy.rs`; Viper: `viper-net::proxy_h2 an_http2_proxy_connections_source_port_is_held_while_it_is_open` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `h2-lock-notice` | a connector layer can give a connection it made a notice (`Conn::on_h2_lock`) that wreq calls once the pool holds the connection's key's HTTP/2 lock for it, right before its HTTP/2 handshake, so a layer racing attempts to one destination gives up the others no earlier than the pool can serve them, and an attempt starting before then is given up too | none | fork: `tests/viper_h2_proxy.rs`; Viper: `viper-net stage::race::tests::an_attempt_joining_before_the_http2_lock_is_given_up` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
+| `kept-407-liveness` | a connection a 407 left open is reused for the retry only when a peek of its socket (`recv` with `MSG_PEEK`) finds it open with no byte unread and its TLS layer holds no plaintext, not by the runtime's cached readiness, which lags a close the reactor has not seen; otherwise the retry opens a new connection, as a browser checks a socket is connected and idle before it reuses it | `adr:net-proxy-kept-407-liveness` | fork: `src/conn/proxy/kept.rs`'s unit tests, `tests/viper_connect_retry.rs`; Viper: `viper-net::proxy_auth_retry a_kept_connection_the_proxy_closed_after_its_407_is_not_reused` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
+| `proxy-guard-slot` | a connection to a proxy that outlives the connect that made it (kept after a 407, or the HTTP/2 connection its tunnels share) has a slot (`GuardSlot`, read from `ProxyFailure::guard_slot` or `Conn::guard_slot`) whose guards drop once, when its socket really closes, whichever connect or tunnel uses it then, so a connector layer counting sockets sees their real close | `adr:net-source-port-h2-proxy` | fork: `src/conn/proxy/slot.rs`'s unit test, `tests/viper_connect_retry.rs`, `tests/viper_h2_proxy.rs`; Viper: `viper-net::proxy_auth_retry an_http1_407s_kept_connection_gives_its_port_back_once_at_its_close` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
+| `connect-auth-hook` | a request's hook (`RequestBuilder::connect_auth`) gives its tunnel's `Proxy-Authorization` each time a `CONNECT` is written for it, over HTTP/1.1 on a new or kept connection or as an HTTP/2 stream, in the place the head's order gives the field and in place of any other; it is outside the pool key and never asked for a pooled tunnel, so a client spends a Digest nonce count only on a `CONNECT` it sends (RFC 7616 section 3.4) while its tunnels stay pooled by proxy | `adr:net-proxy-digest-tunnel-replay` | fork: `tests/viper_connect_retry.rs`, `tests/viper_h2_proxy.rs`; Viper: `viper-net::proxy_auth each_new_tunnel_connection_sends_the_next_nonce_count_up_front` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 
 ## typed-proxy-errors
 
@@ -506,8 +509,8 @@ headers and ALPN list) and the `CONNECT`'s authority. A request given it
 (`RequestBuilder::proxy_connection`, carried on the connection descriptor
 outside the pool key) writes its tunnel's `CONNECT` on it, in
 `src/conn/connector.rs`, when its tunnel goes through that proxy to that
-authority and the proxy has not closed it or sent anything since (a read
-with no waker); otherwise it connects as before. Clones share the one
+authority and the proxy has not closed it or sent anything since (a peek
+of its socket since `kept-407-liveness`); otherwise it connects as before. Clones share the one
 connection, taken once; it closes when the last is dropped, or 30 seconds
 after the 407 on the runtime's timer. Over HTTP/2 the retry is already a
 new stream of the shared connection. Without a handle nothing changes.
@@ -556,6 +559,57 @@ others from the notice gives them up when `Pool::superseded` finds the lock
 held, so their requests wait for that connection. Without a notice nothing
 changes.
 
+## kept-407-liveness
+
+`ProxyConnection::take` (`connect-407-retry`) checked a kept connection
+with one read poll under a no-op waker. That reads the runtime's cached
+readiness, which a short read of the 407 clears, so a close that reached
+the socket after it, and that the reactor had not yet seen, passed the
+check, and the retry's `CONNECT` went on a closed socket and failed as
+`Closed`. With the patch, `src/conn/proxy/kept.rs` asks the socket itself:
+the stream is reused only when its TLS layer holds no plaintext
+(`SSL_pending`) and a `recv` with `MSG_PEEK` of one byte would block; an
+end of stream or a byte means the proxy closed it or sent something
+unexpected, and the retry opens a new connection, as a browser checks that
+a socket is connected and idle before it reuses it for an auth retry.
+Without tokio's sockets (`compio-rt` alone) the stream is reused as
+before.
+
+## proxy-guard-slot
+
+A connector layer that counts sockets (a source port given back when its
+socket closes, `local-port-bind`) sees a connect end and a connection
+drop, but a proxy socket can outlive both: one a 407 left open for the
+retry (`connect-407-retry`) outlives its failed connect, and the HTTP/2
+connection to a proxy (`h2-proxy-connect`) outlives each tunnel over it.
+With the patch, such a socket has a slot (`src/conn/proxy/slot.rs`,
+exported as `wreq::GuardSlot`) with its addresses; a guard held in it
+drops once, when the socket really closes, and one held after that drops
+at once. A failure that leaves the socket open carries it
+(`ProxyFailure::guard_slot`): the 407's kept connection, or the shared
+HTTP/2 connection whose stream failed. A connection made over such a
+socket carries it too (`Conn::guard_slot`): each tunnel over the shared
+connection, and a retry that took the kept one. The kept connection's
+closer travels with its stream, into the retry's connection, a later
+407's kept connection, or the drop of an expired, refused or closed one;
+the shared connection's closer drops when its connection task ends. The
+`Conn` drops its slot after its stream. Without a guard nothing changes.
+
+## connect-auth-hook
+
+A tunnel's `CONNECT` fields (`request-connect-fields`) are part of the pool
+key, so a value made per `CONNECT`, such as Digest's with a rising nonce
+count (RFC 7616 section 3.4), kept every request off the tunnels already
+pooled. With the patch, `RequestBuilder::connect_auth` carries a hook on
+the connection descriptor, outside the key, and the connector asks it only
+as it writes a `CONNECT`: an HTTP/1.1 one on a new connection or on one a
+407 left open (`keep` in `src/conn/connector.rs`), or an HTTP/2 stream's
+(`src/conn/proxy/h2.rs`). Its value is that `CONNECT`'s
+`Proxy-Authorization`, in place of the proxy's own or the request's
+`connect_headers`', where `connect_order` places the field. A pooled
+tunnel asks nothing. Without a hook, or with one answering `None`, nothing
+changes.
+
 ## Rebase procedure
 
 1. A new wreq release gets a new branch, `viper/wreq-<version>`, from the
@@ -592,3 +646,4 @@ changes.
 | WREQ-FORK-5 | the last commit of this range | the patch `connect-superseded` and the follow-ups of `ws-tunnel` |
 | WREQ-PROXY-CONN-1 | the last commit of this range | the patches `connect-407-retry`, `h2-proxy-profile` and `h2-proxy-addresses` |
 | WREQ-SUPERSEDED-2 | the last commit of this range | the patch `h2-lock-notice` and the follow-up of `connect-superseded` |
+| WREQ-PROXY-PORT-LIFETIME-1 | the last commit of this range | the patches `kept-407-liveness`, `proxy-guard-slot` and `connect-auth-hook` |
