@@ -27,7 +27,15 @@ use wreq_proto::{
 };
 
 use super::tunnel::TunnelError;
+// VIPER-PATCH(proxy-guard-slot): the shared socket's slot, and a failure
+// after the connection is made carrying it.
+use super::{
+    failure::ProxyFailure,
+    slot::{GuardSlot, SlotCloser},
+};
 use crate::{
+    // VIPER-PATCH(connect-auth-hook): the `CONNECT`'s credentials hook.
+    client::layer::config::ConnectAuth,
     // VIPER-PATCH(h2-proxy-addresses): the socket's addresses.
     conn::{Connected, Connection, TlsConn, http::HttpInfo, tls_info::TlsInfoFactory},
     ext::UriExt,
@@ -57,7 +65,13 @@ pub(crate) struct Shared {
 
 // VIPER-PATCH(h2-proxy-addresses): an open connection: its proxy, its
 // sender and its socket's addresses.
-type Open = (Intercept, SendRequest<Empty<Bytes>>, Option<HttpInfo>);
+// VIPER-PATCH(proxy-guard-slot): and its socket's slot.
+type Open = (
+    Intercept,
+    SendRequest<Empty<Bytes>>,
+    Option<HttpInfo>,
+    GuardSlot,
+);
 
 /// A tunnel's first leg: a `CONNECT` stream, or a connection to the proxy
 /// that did not select `h2`, for an HTTP/1.1 `CONNECT`.
@@ -75,14 +89,22 @@ pub(crate) enum Opened<T> {
 /// connection to the proxy failed, the proxy answered with a status other
 /// than 200, or the stream or connection failed (`Io`), for example when the
 /// proxy reset the stream.
+// VIPER-PATCH(proxy-guard-slot): as a `ProxyFailure`, with the shared
+// connection's slot once it is made.
 pub(crate) async fn open<S, T>(
     shared: &Shared,
     proxy: &Intercept,
     // VIPER-PATCH(connect-head-fields): the head's order too.
-    (alpn, fields, order): (&[AlpnProtocol], Option<&HeaderMap>, Option<&OrigHeaderMap>),
+    // VIPER-PATCH(connect-auth-hook): and the credentials hook.
+    (alpn, fields, order, auth): (
+        &[AlpnProtocol],
+        Option<&HeaderMap>,
+        Option<&OrigHeaderMap>,
+        Option<&ConnectAuth>,
+    ),
     mut connector: HttpsConnector<S>,
     dst: &Uri,
-) -> Result<Opened<MaybeHttpsStream<T>>, TunnelError>
+) -> Result<Opened<MaybeHttpsStream<T>>, ProxyFailure>
 where
     S: Service<Uri, Response = T> + Send,
     S::Error: Into<BoxError>,
@@ -92,7 +114,8 @@ where
     let host = dst.host().ok_or(TunnelError::MissingHost)?;
     let authority = format!("{host}:{}", dst.port_or_default());
     // VIPER-PATCH(h2-proxy-addresses): with the socket's addresses.
-    let (mut sender, info) = match find(shared, proxy) {
+    // VIPER-PATCH(proxy-guard-slot): and its slot.
+    let (sender, info, slot) = match find(shared, proxy) {
         Some(found) => found,
         None => {
             connector.proxy_alpn(alpn);
@@ -108,13 +131,41 @@ where
             }
             // VIPER-PATCH(h2-proxy-addresses): the TCP socket's, below TLS.
             let info = http_info(stream.get_ref());
+            // VIPER-PATCH(proxy-guard-slot): closed with the connection.
+            let addresses = info
+                .as_ref()
+                .map(|info| (info.local_addr, info.remote_addr));
+            let closer = SlotCloser::new(addresses);
+            let slot = closer.slot();
             // VIPER-PATCH(h2-proxy-profile): with the client's options.
-            let sender = handshake(TlsConn { stream }, shared.options.clone()).await?;
+            let io = TlsConn { stream };
+            let sender = handshake(io, shared.options.clone(), closer).await?;
             let mut list = shared.open.lock().unwrap_or_else(PoisonError::into_inner);
-            list.push((proxy.clone(), sender.clone(), info.clone()));
-            (sender, info)
+            list.push((proxy.clone(), sender.clone(), info.clone(), slot.clone()));
+            (sender, info, slot)
         }
     };
+    // VIPER-PATCH(proxy-guard-slot): the stream's failure with the slot.
+    let streamed = stream(sender, proxy, (authority, fields, order, auth)).await;
+    let upgraded =
+        streamed.map_err(|error| ProxyFailure::from(error).with_slot(Some(slot.clone())))?;
+    // VIPER-PATCH(h2-proxy-addresses): with the socket's addresses.
+    Ok(Opened::Stream(H2Tunnel(Mutex::new(upgraded), info, slot)))
+}
+
+// VIPER-PATCH(proxy-guard-slot): the `CONNECT` stream to `authority` on
+// `sender`, as before, apart from the connection.
+async fn stream(
+    mut sender: SendRequest<Empty<Bytes>>,
+    proxy: &Intercept,
+    // VIPER-PATCH(connect-auth-hook): with the credentials hook.
+    (authority, fields, order, auth): (
+        String,
+        Option<&HeaderMap>,
+        Option<&OrigHeaderMap>,
+        Option<&ConnectAuth>,
+    ),
+) -> Result<Upgraded, TunnelError> {
     let mut request = Request::builder().method(Method::CONNECT).uri(authority);
     if let Some(auth) = proxy.basic_auth() {
         request = request.header(PROXY_AUTHORIZATION, auth.clone());
@@ -126,6 +177,11 @@ where
     // VIPER-PATCH(request-connect-fields): the request's own fields.
     if let Some(fields) = fields {
         request.headers_mut().extend(fields.clone());
+    }
+    // VIPER-PATCH(connect-auth-hook): the hook's value, asked as the stream's
+    // `CONNECT` is written.
+    if let Some(value) = auth.and_then(ConnectAuth::value) {
+        request.headers_mut().insert(PROXY_AUTHORIZATION, value);
     }
     // VIPER-PATCH(connect-head-fields): in the request's order.
     if let Some(order) = order {
@@ -144,9 +200,7 @@ where
         }
         status => return Err(TunnelError::TunnelUnsuccessful(Some(status))),
     }
-    let upgraded = upgrade::on(response).await.map_err(failed)?;
-    // VIPER-PATCH(h2-proxy-addresses): with the socket's addresses.
-    Ok(Opened::Stream(H2Tunnel(Mutex::new(upgraded), info)))
+    upgrade::on(response).await.map_err(failed)
 }
 
 /// A failure of the HTTP/2 connection or stream, after the connection to
@@ -157,14 +211,15 @@ fn failed(error: impl Into<BoxError>) -> TunnelError {
 
 /// A clone of `proxy`'s open connection, after dropping closed ones.
 // VIPER-PATCH(h2-proxy-addresses): with its socket's addresses.
+// VIPER-PATCH(proxy-guard-slot): and its slot.
 fn find(
     shared: &Shared,
     proxy: &Intercept,
-) -> Option<(SendRequest<Empty<Bytes>>, Option<HttpInfo>)> {
+) -> Option<(SendRequest<Empty<Bytes>>, Option<HttpInfo>, GuardSlot)> {
     let mut list = shared.open.lock().unwrap_or_else(PoisonError::into_inner);
-    list.retain(|(_, sender, _)| !sender.is_closed());
-    let found = list.iter().find(|(key, _, _)| key == proxy);
-    found.map(|(_, sender, info)| (sender.clone(), info.clone()))
+    list.retain(|(_, sender, _, _)| !sender.is_closed());
+    let found = list.iter().find(|(key, ..)| key == proxy);
+    found.map(|(_, sender, info, slot)| (sender.clone(), info.clone(), slot.clone()))
 }
 
 // VIPER-PATCH(h2-proxy-addresses): the local and peer addresses `io`'s
@@ -180,9 +235,12 @@ fn http_info(io: &impl Connection) -> Option<HttpInfo> {
 // VIPER-PATCH(h2-proxy-profile): with `options` (SETTINGS and their order,
 // the connection window, the HEADERS priority and pseudo-header order), or
 // wreq-proto's defaults without them.
+// VIPER-PATCH(proxy-guard-slot): `closer` is dropped once the connection
+// has ended and its socket closed.
 async fn handshake<T>(
     io: T,
     options: Option<Http2Options>,
+    closer: SlotCloser,
 ) -> Result<SendRequest<Empty<Bytes>>, TunnelError>
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -196,6 +254,7 @@ where
     let (mut sender, conn) = builder.handshake(io).await.map_err(failed)?;
     exec.execute(async move {
         drop(conn.await);
+        drop(closer); // VIPER-PATCH(proxy-guard-slot)
     });
     sender.ready().await.map_err(failed)?;
     Ok(sender)
@@ -206,9 +265,15 @@ where
 /// holds `&mut`.
 // VIPER-PATCH(h2-proxy-addresses): with the addresses of the socket to the
 // proxy.
-pub(crate) struct H2Tunnel(Mutex<Upgraded>, Option<HttpInfo>);
+// VIPER-PATCH(proxy-guard-slot): and its slot.
+pub(crate) struct H2Tunnel(Mutex<Upgraded>, Option<HttpInfo>, GuardSlot);
 
 impl H2Tunnel {
+    // VIPER-PATCH(proxy-guard-slot): the shared socket's slot.
+    pub(crate) fn slot(&self) -> GuardSlot {
+        self.2.clone()
+    }
+
     fn stream(self: Pin<&mut Self>) -> Pin<&mut Upgraded> {
         Pin::new(
             self.get_mut()

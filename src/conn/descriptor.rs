@@ -12,8 +12,12 @@ use http::{HeaderMap, Uri, Version};
 use lru::DefaultHasher;
 
 use crate::{
-    client::layer::config::ConnectFields, conn::net::SocketBindOptions, group::Group,
-    proxy::Matcher, tls::TlsOptions,
+    // VIPER-PATCH(connect-auth-hook): the `CONNECT`'s credentials hook.
+    client::layer::config::{ConnectAuth, ConnectFields},
+    conn::net::SocketBindOptions,
+    group::Group,
+    proxy::Matcher,
+    tls::TlsOptions,
 };
 // VIPER-PATCH(connect-head-fields): the `CONNECT` head's order.
 use crate::header::OrigHeaderMap;
@@ -45,6 +49,9 @@ pub(crate) struct ConnectionDescriptor {
     // VIPER-PATCH(connect-407-retry): a retry's kept connection, not part
     // of the key.
     proxy_connection: Option<ProxyConnection>,
+    // VIPER-PATCH(connect-auth-hook): the `CONNECT`'s credentials hook, not
+    // part of the key.
+    connect_auth: Option<ConnectAuth>,
     connection_id: ConnectionId,
 }
 
@@ -114,6 +121,7 @@ impl ConnectionDescriptor {
             socket_bind,
             connect_fields,
             proxy_connection: None, // VIPER-PATCH(connect-407-retry)
+            connect_auth: None,     // VIPER-PATCH(connect-auth-hook)
             connection_id,
         }
     }
@@ -123,6 +131,19 @@ impl ConnectionDescriptor {
     pub(crate) fn with_proxy_connection(mut self, kept: Option<ProxyConnection>) -> Self {
         self.proxy_connection = kept;
         self
+    }
+
+    // VIPER-PATCH(connect-auth-hook): the hook asked for each `CONNECT`'s
+    // credentials.
+    pub(crate) fn with_connect_auth(mut self, hook: Option<ConnectAuth>) -> Self {
+        self.connect_auth = hook;
+        self
+    }
+
+    // VIPER-PATCH(connect-auth-hook): that hook, if any.
+    #[inline]
+    pub(crate) fn connect_auth(&self) -> Option<&ConnectAuth> {
+        self.connect_auth.as_ref()
     }
 
     // VIPER-PATCH(connect-407-retry): that connection, if any.

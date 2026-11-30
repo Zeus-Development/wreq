@@ -6,6 +6,8 @@ pub mod failure;
 pub(crate) mod h2;
 // VIPER-PATCH(connect-407-retry): a connection kept after a 407.
 pub mod kept;
+// VIPER-PATCH(proxy-guard-slot): a guard held until a proxy socket closes.
+pub mod slot;
 #[cfg(feature = "socks")]
 pub mod socks;
 pub mod tunnel;

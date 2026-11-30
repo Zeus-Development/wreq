@@ -6,7 +6,7 @@ use std::{
 };
 
 use futures_util::future::{self, Either, Ready};
-use http::{HeaderMap, HeaderName, Request, Response, Version};
+use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, Version};
 use tower::{Layer, Service};
 use wreq_proto::{http1::Http1Options, http2::Http2Options};
 
@@ -124,6 +124,29 @@ pub(crate) struct RequestOptions {
     pub connect_fields: Option<ConnectFields>,
     // VIPER-PATCH(connect-407-retry): a connection a 407 left open.
     pub proxy_connection: Option<crate::ProxyConnection>,
+    // VIPER-PATCH(connect-auth-hook): asked for a `CONNECT`'s credentials.
+    pub connect_auth: Option<ConnectAuth>,
+}
+
+// VIPER-PATCH(connect-auth-hook): a browser answers a proxy's challenge
+// with a value made for each `CONNECT` it writes (a Digest nonce count,
+// RFC 7616 section 3.4), while its tunnels stay pooled by the proxy alone.
+/// The caller's hook giving a tunnel's `Proxy-Authorization` each time a
+/// `CONNECT` is written; not part of the pool key.
+#[derive(Clone)]
+pub(crate) struct ConnectAuth(pub Arc<dyn Fn() -> Option<HeaderValue> + Send + Sync>);
+
+impl ConnectAuth {
+    /// The hook's value for the `CONNECT` being written, if any.
+    pub(crate) fn value(&self) -> Option<HeaderValue> {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for ConnectAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ConnectAuth")
+    }
 }
 
 /// Configuration for the [`ConfigService`].

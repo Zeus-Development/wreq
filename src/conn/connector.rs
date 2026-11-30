@@ -30,6 +30,10 @@ use wreq_proto::http2::Http2Options;
 use http::Uri;
 
 use super::proxy::kept::{ProxyConnection, ProxyStream};
+// VIPER-PATCH(proxy-guard-slot): the slot travels with a kept socket.
+use super::proxy::slot::{Held, SlotCloser};
+// VIPER-PATCH(connect-auth-hook): the `CONNECT`'s credentials hook.
+use crate::client::layer::config::ConnectAuth;
 
 use crate::{
     dns::DynResolver,
@@ -240,17 +244,41 @@ impl ConnectorBuilder {
 // VIPER-PATCH(connect-407-retry): the tunnel's `CONNECT` on `conn`; a 407
 // that leaves the connection open gives it back on the failure, kept for a
 // retry through `proxy` to `dst`.
+// VIPER-PATCH(proxy-guard-slot): `conn`'s slot, if it has one, goes with
+// the tunnel or the kept connection; a 407 that keeps a connection without
+// one gives it its slot, on the failure too.
+// VIPER-PATCH(connect-auth-hook): `auth` is asked now, as the `CONNECT` is
+// written.
 async fn keep(
-    tunnel: &proxy::tunnel::TunnelConnector<HttpsConnector<HttpConnector>>,
-    conn: ProxyStream,
-    (dst, proxy): (&Uri, &Intercept),
-) -> Result<ProxyStream, proxy::failure::ProxyFailure> {
+    tunnel: proxy::tunnel::TunnelConnector<HttpsConnector<HttpConnector>>,
+    (conn, closer): (ProxyStream, Option<SlotCloser>),
+    (dst, proxy, auth): (&Uri, &Intercept, Option<&ConnectAuth>),
+) -> Result<(ProxyStream, Option<SlotCloser>), proxy::failure::ProxyFailure> {
+    let tunnel = match auth.and_then(ConnectAuth::value) {
+        Some(value) => tunnel.with_auth(value),
+        None => tunnel,
+    };
     let mut kept = None;
-    let tunnelled = tunnel.tunnel_over(conn, dst, &mut kept).await;
-    tunnelled.map_err(|error| {
-        let kept = kept.map(|conn| ProxyConnection::new(conn, proxy, authority(dst)));
-        proxy::failure::ProxyFailure::from(error).with_connection(kept)
-    })
+    let error = match tunnel.tunnel_over(conn, dst, &mut kept).await {
+        Ok(tunnel) => return Ok((tunnel, closer)),
+        Err(error) => error,
+    };
+    let kept = kept.map(|conn| {
+        let closer = closer.unwrap_or_else(|| SlotCloser::new(addresses(&conn)));
+        ProxyConnection::new((conn, closer), proxy, authority(dst))
+    });
+    let slot = kept.as_ref().map(ProxyConnection::slot);
+    let failure = proxy::failure::ProxyFailure::from(error);
+    Err(failure.with_connection(kept).with_slot(slot))
+}
+
+// VIPER-PATCH(proxy-guard-slot): the local and peer addresses of `conn`'s
+// TCP socket, if the transport gives them.
+fn addresses(conn: &impl Connection) -> Option<(std::net::SocketAddr, std::net::SocketAddr)> {
+    let mut extensions = ::http::Extensions::new();
+    conn.connected().set_extras(&mut extensions);
+    let info = extensions.get::<super::http::HttpInfo>()?;
+    Some((info.local_addr, info.remote_addr))
 }
 
 // VIPER-PATCH(connect-407-retry): a `CONNECT`'s authority, `host:port`.
@@ -322,6 +350,7 @@ impl TransportConnector {
                 proxy: None,
                 guard: None,      // VIPER-PATCH(connector-layer-identity)
                 on_h2_lock: None, // VIPER-PATCH(h2-lock-notice)
+                held: None,       // VIPER-PATCH(proxy-guard-slot)
             },
             MaybeHttpsStream::Https(stream) => Conn {
                 stream: self.config.verbose.wrap(TlsConn { stream }),
@@ -329,6 +358,7 @@ impl TransportConnector {
                 proxy: None,
                 guard: None,      // VIPER-PATCH(connector-layer-identity)
                 on_h2_lock: None, // VIPER-PATCH(h2-lock-notice)
+                held: None,       // VIPER-PATCH(proxy-guard-slot)
             },
         };
 
@@ -353,6 +383,7 @@ impl TransportConnector {
             proxy: proxy.into(),
             guard: None,      // VIPER-PATCH(connector-layer-identity)
             on_h2_lock: None, // VIPER-PATCH(h2-lock-notice)
+            held: None,       // VIPER-PATCH(proxy-guard-slot)
         })
     }
 
@@ -489,32 +520,45 @@ impl TransportConnector {
 
                         // VIPER-PATCH(connect-407-retry): first the connection
                         // a 407 left open, if the retry goes where it was kept for.
+                        // VIPER-PATCH(connect-auth-hook): asked for each
+                        // `CONNECT` written.
+                        let auth = descriptor.connect_auth().cloned();
+                        let auth = auth.as_ref();
                         let kept = descriptor.proxy_connection();
                         let kept = kept.and_then(|kept| kept.take(&proxy, &authority(&uri)));
                         // VIPER-PATCH(h2-proxy-connect): a CONNECT stream, else
                         // HTTP/1.1 on the connection made with the list.
                         // VIPER-PATCH(connect-407-retry): the kept one first.
+                        // VIPER-PATCH(proxy-guard-slot): with its slot.
                         if let Some(conn) = kept {
-                            keep(&tunnel, conn, (&uri, &proxy)).await?
+                            let (conn, closer) = conn;
+                            keep(tunnel, (conn, Some(closer)), (&uri, &proxy, auth)).await?
                         } else if let Some(alpn) = h2_alpn {
                             let shared = &self.config.h2_proxies;
                             let opened = proxy::h2::open(
                                 shared,
                                 &proxy,
                                 // VIPER-PATCH(connect-head-fields): with the order.
-                                (alpn, fields.as_ref(), order.as_ref()),
+                                // VIPER-PATCH(connect-auth-hook): and the hook.
+                                (alpn, fields.as_ref(), order.as_ref(), auth),
                                 connector.clone(),
                                 &uri,
                             );
-                            match opened.await.map_err(proxy::failure::ProxyFailure::from)? {
+                            // VIPER-PATCH(proxy-guard-slot): a failure after the
+                            // shared connection is made carries its slot.
+                            match opened.await? {
                                 proxy::h2::Opened::Stream(stream) => {
+                                    // VIPER-PATCH(proxy-guard-slot): the
+                                    // shared socket's slot.
+                                    let held = Some(Held::Shared(stream.slot()));
                                     let conn = EstablishedConn::new(stream, descriptor);
                                     let io = connector.call(conn).await?;
-                                    return self.tunnel_conn_from_stream(io);
+                                    let conn = self.tunnel_conn_from_stream(io)?;
+                                    return Ok(conn.held(held));
                                 }
                                 // VIPER-PATCH(connect-407-retry): kept on a 407.
                                 proxy::h2::Opened::Http1(conn) => {
-                                    keep(&tunnel, conn, (&uri, &proxy)).await?
+                                    keep(tunnel, (conn, None), (&uri, &proxy, auth)).await?
                                 }
                             }
                         } else {
@@ -528,9 +572,11 @@ impl TransportConnector {
                                 proxy::failure::ProxyFailure::from(error)
                             };
                             let conn = connecting.map_err(failed)?;
-                            keep(&tunnel, conn, (&uri, &proxy)).await?
+                            keep(tunnel, (conn, None), (&uri, &proxy, auth)).await?
                         }
                     };
+                    // VIPER-PATCH(proxy-guard-slot): the kept socket's slot.
+                    let (tunneled, closer) = tunneled;
 
                     // Wrap the established tunneled stream with TLS.
                     let io = connector
@@ -544,7 +590,9 @@ impl TransportConnector {
                         }
                     });
 
-                    return self.tunnel_conn_from_stream(io);
+                    // VIPER-PATCH(proxy-guard-slot): owning the kept socket's slot.
+                    let conn = self.tunnel_conn_from_stream(io)?;
+                    return Ok(conn.held(closer.map(Held::Owned)));
                 }
 
                 *descriptor.uri_mut() = proxy_uri;

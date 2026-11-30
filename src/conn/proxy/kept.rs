@@ -15,6 +15,8 @@ use http::Uri;
 use tower::Service;
 use wreq_proto::rt::{Executor as _, Timer as _};
 
+// VIPER-PATCH(proxy-guard-slot): the socket's slot travels with it.
+use super::slot::{GuardSlot, SlotCloser};
 use crate::{
     conn::HttpConnector,
     proxy::matcher::Intercept,
@@ -43,13 +45,16 @@ pub(crate) type ProxyStream = MaybeHttpsStream<<HttpConnector as Service<Uri>>::
 pub struct ProxyConnection(Arc<Kept>);
 
 /// The stream, and the proxy and `CONNECT` authority it was kept for.
+// VIPER-PATCH(proxy-guard-slot): with the socket's slot, whose closer goes
+// with the stream.
 struct Kept {
     proxy: Intercept,
     authority: String,
-    stream: Mutex<Option<ProxyStream>>,
+    stream: Mutex<Option<(ProxyStream, SlotCloser)>>,
+    slot: GuardSlot,
 }
 
-fn held(kept: &Kept) -> MutexGuard<'_, Option<ProxyStream>> {
+fn held(kept: &Kept) -> MutexGuard<'_, Option<(ProxyStream, SlotCloser)>> {
     kept.stream.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -57,12 +62,19 @@ impl ProxyConnection {
     /// Keeps `stream`, a connection to `proxy` that a `CONNECT` to
     /// `authority` was answered on, closing it [`KEPT_FOR`] from now if no
     /// retry took it.
-    pub(crate) fn new(stream: ProxyStream, proxy: &Intercept, authority: String) -> Self {
-        let stream = Mutex::new(Some(stream));
+    // VIPER-PATCH(proxy-guard-slot): with `closer`, its socket's.
+    pub(crate) fn new(
+        (stream, closer): (ProxyStream, SlotCloser),
+        proxy: &Intercept,
+        authority: String,
+    ) -> Self {
+        let slot = closer.slot();
+        let stream = Mutex::new(Some((stream, closer)));
         let kept = Arc::new(Kept {
             proxy: proxy.clone(),
             authority,
             stream,
+            slot,
         });
         let expiring = Arc::downgrade(&kept);
         Executor::default().execute(async move {
@@ -77,13 +89,23 @@ impl ProxyConnection {
     /// The kept stream, at most once, for a tunnel through `proxy` to
     /// `authority` only, unless the proxy has closed it or sent anything
     /// since its 407.
-    pub(crate) fn take(&self, proxy: &Intercept, authority: &str) -> Option<ProxyStream> {
+    // VIPER-PATCH(proxy-guard-slot): with its socket's closer.
+    pub(crate) fn take(
+        &self,
+        proxy: &Intercept,
+        authority: &str,
+    ) -> Option<(ProxyStream, SlotCloser)> {
         let kept = &self.0;
         if kept.proxy != *proxy || kept.authority != authority {
             return None;
         }
-        let stream = held(kept).take()?;
-        idle(&stream).then_some(stream)
+        let (stream, closer) = held(kept).take()?;
+        idle(&stream).then_some((stream, closer))
+    }
+
+    // VIPER-PATCH(proxy-guard-slot): the kept socket's slot.
+    pub(crate) fn slot(&self) -> GuardSlot {
+        self.0.slot.clone()
     }
 }
 
@@ -139,7 +161,9 @@ mod tests {
     /// short read, as after a 407.
     async fn read_once() -> (MaybeHttpsStream<TcpStream>, std::net::TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
         let (mut peer, _) = listener.accept().unwrap();
         peer.write_all(b"407").unwrap();
         let mut buf = [0; 64];

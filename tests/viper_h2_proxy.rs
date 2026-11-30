@@ -968,3 +968,153 @@ async fn tunnels_over_an_http2_proxy_give_its_sockets_addresses() {
     }
     assert_eq!(read[0].0, read[1].0, "one socket");
 }
+
+// VIPER-PATCH(proxy-guard-slot): the shared HTTP/2 connection's slot, read
+// from each tunnel made over it or from a failed stream's failure, holds a
+// guard until that connection closes.
+type Slots = Arc<Mutex<Vec<Option<wreq::GuardSlot>>>>;
+
+#[derive(Clone, Default)]
+struct Slotting(Slots);
+
+impl<S> tower::Layer<S> for Slotting {
+    type Service = SlottingService<S>;
+    fn layer(&self, inner: S) -> SlottingService<S> {
+        SlottingService(inner, self.0.clone())
+    }
+}
+
+#[derive(Clone)]
+struct SlottingService<S>(S, Slots);
+
+impl<S> tower::Service<wreq::Unnameable> for SlottingService<S>
+where
+    S: tower::Service<wreq::Unnameable, Response = wreq::Conn, Error = tower::BoxError>,
+    S::Future: Send + 'static,
+{
+    type Response = wreq::Conn;
+    type Error = tower::BoxError;
+    type Future = Pin<Box<dyn Future<Output = Result<wreq::Conn, tower::BoxError>> + Send>>;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), tower::BoxError>> {
+        self.0.poll_ready(cx)
+    }
+
+    fn call(&mut self, target: wreq::Unnameable) -> Self::Future {
+        let slots = self.1.clone();
+        let connecting = self.0.call(target);
+        Box::pin(async move {
+            let conn = connecting.await?;
+            slots.lock().unwrap().push(conn.guard_slot());
+            Ok(conn)
+        })
+    }
+}
+
+/// Counts its drops.
+struct Dropped(Arc<AtomicUsize>);
+
+impl Drop for Dropped {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn slotting_client(proxy: &Proxy, slotting: &Slotting) -> Client {
+    let config = wreq::Proxy::all(&proxy.url).unwrap().alpn_protocols(BOTH);
+    Client::builder()
+        .proxy(config)
+        .connector_layer(slotting.clone())
+        .tls_cert_verification(false)
+        .build()
+        .unwrap()
+}
+
+/// Waits up to 10 seconds for `drops` to reach 1.
+async fn dropped_once(drops: &AtomicUsize) {
+    let waiting = async {
+        while drops.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(10), waiting);
+    waited.await.unwrap();
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn tunnels_over_an_http2_proxy_share_its_sockets_slot_until_it_closes() {
+    let (first, second) = (origin().await, origin().await);
+    let proxy = proxy(H2_AND_HTTP1, None).await;
+    let slotting = Slotting::default();
+    let client = slotting_client(&proxy, &slotting);
+    assert_eq!(get(&client, first).await.unwrap(), first.to_string());
+    let slot = slotting.0.lock().unwrap()[0]
+        .clone()
+        .expect("the shared slot");
+    let drops = Arc::new(AtomicUsize::new(0));
+    slot.hold(Box::new(Dropped(Arc::clone(&drops))));
+    assert_eq!(get(&client, second).await.unwrap(), second.to_string());
+    let slots = slotting.0.lock().unwrap().clone();
+    assert_eq!(slots.len(), 2);
+    let second_slot = slots[1].clone().expect("the same slot");
+    assert_eq!(second_slot.addresses(), slot.addresses(), "one socket");
+    let peer: std::net::SocketAddr = proxy.url["https://".len()..].parse().unwrap();
+    assert_eq!(slot.addresses().map(|(_, to)| to), Some(peer));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(drops.load(Ordering::SeqCst), 0, "the connection is open");
+    drop(client);
+    dropped_once(&drops).await;
+}
+
+#[tokio::test]
+async fn a_failed_stream_leaves_the_shared_connections_slot_on_its_failure() {
+    let (first, second) = (origin().await, origin().await);
+    let refusal = Refusal::Status(StatusCode::PROXY_AUTHENTICATION_REQUIRED);
+    let proxy = proxy(H2_AND_HTTP1, Some((first, refusal))).await;
+    let slotting = Slotting::default();
+    let client = slotting_client(&proxy, &slotting);
+    let error = get(&client, first).await.unwrap_err();
+    let slot = proxy_failure(&error).guard_slot().expect("the shared slot");
+    let drops = Arc::new(AtomicUsize::new(0));
+    slot.hold(Box::new(Dropped(Arc::clone(&drops))));
+    assert_eq!(get(&client, second).await.unwrap(), second.to_string());
+    assert_eq!(proxy.accepted.load(Ordering::SeqCst), 1);
+    let made = slotting.0.lock().unwrap()[0].clone().unwrap();
+    assert_eq!(made.addresses(), slot.addresses());
+    assert_eq!(drops.load(Ordering::SeqCst), 0, "the connection is open");
+    drop(client);
+    dropped_once(&drops).await;
+}
+
+// VIPER-PATCH(connect-auth-hook): each `CONNECT` stream asks the hook and
+// carries its value; a pooled tunnel asks nothing.
+#[tokio::test]
+async fn each_connect_stream_asks_the_hook_once() {
+    let (first, second) = (origin().await, origin().await);
+    let proxy = proxy(H2_AND_HTTP1, None).await;
+    let client = client(&proxy, Some(BOTH));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let hook: Arc<dyn Fn() -> Option<hyper::header::HeaderValue> + Send + Sync> =
+        Arc::new(move || {
+            let call = counted.fetch_add(1, Ordering::SeqCst) + 1;
+            hyper::header::HeaderValue::from_str(&format!("Digest nc={call}")).ok()
+        });
+    for port in [first, second, first] {
+        let url = format!("https://127.0.0.1:{port}/");
+        let sent = client.get(url).connect_auth(Arc::clone(&hook)).send().await;
+        assert_eq!(sent.unwrap().text().await.unwrap(), port.to_string());
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "the third is pooled");
+    let seen = proxy.connects.lock().unwrap().clone();
+    let values = [
+        Some("Digest nc=1".to_owned()),
+        Some("Digest nc=2".to_owned()),
+    ];
+    assert_eq!(seen, values);
+    assert_eq!(proxy.accepted.load(Ordering::SeqCst), 1);
+}

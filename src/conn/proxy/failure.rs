@@ -10,6 +10,8 @@ use http::{HeaderMap, StatusCode};
 use crate::error::BoxError;
 // VIPER-PATCH(connect-407-retry): a connection kept after a 407.
 use super::kept::ProxyConnection;
+// VIPER-PATCH(proxy-guard-slot): the slot of a socket left open.
+use super::slot::GuardSlot;
 
 /// A failed connection through a proxy.
 ///
@@ -27,6 +29,8 @@ pub struct ProxyFailure {
     fields: Option<Box<HeaderMap>>,
     // VIPER-PATCH(connect-407-retry): the connection a 407 left open.
     connection: Option<ProxyConnection>,
+    // VIPER-PATCH(proxy-guard-slot): the slot of the socket left open.
+    slot: Option<GuardSlot>,
 }
 
 /// What failed in a connection through a proxy.
@@ -68,6 +72,7 @@ impl ProxyFailure {
             source: source.into(),
             fields: None,
             connection: None, // VIPER-PATCH(connect-407-retry)
+            slot: None,       // VIPER-PATCH(proxy-guard-slot)
         }
     }
 
@@ -86,6 +91,23 @@ impl ProxyFailure {
     // VIPER-PATCH(connect-407-retry): the kept connection.
     pub fn connection(&self) -> Option<ProxyConnection> {
         self.connection.clone()
+    }
+
+    // VIPER-PATCH(proxy-guard-slot): keeps the slot of the socket left open.
+    pub(crate) fn with_slot(mut self, slot: Option<GuardSlot>) -> Self {
+        self.slot = slot;
+        self
+    }
+
+    /// The slot of the connection to the proxy that this failure left open:
+    /// the one a 407 kept for the retry ([`Self::connection`]), or the HTTP/2
+    /// connection to the proxy that the tunnel's stream failed on, which
+    /// stays open for later tunnels; `None` when the failure closed the
+    /// connection or none was made. A guard held in it drops when that
+    /// socket closes.
+    // VIPER-PATCH(proxy-guard-slot): the slot.
+    pub fn guard_slot(&self) -> Option<GuardSlot> {
+        self.slot.clone()
     }
 
     // VIPER-PATCH(connect-challenge-fields): keeps a 407's fields.

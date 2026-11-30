@@ -6,7 +6,10 @@
 //! closed when its handle is dropped, or 30 seconds after the 407.
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -16,7 +19,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::mpsc,
 };
-use wreq::{Client, ProxyConnection, ProxyFailure};
+use wreq::{Client, GuardSlot, ProxyConnection, ProxyFailure};
 
 const CHALLENGE: &str = "HTTP/1.1 407 Proxy Authentication Required\r\n\
                          Proxy-Authenticate: Basic realm=\"retry\"\r\n\
@@ -59,9 +62,13 @@ async fn serve(mut stream: TcpStream, number: usize, (challenge, closing, proxy)
             continue;
         }
         stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
-        read_head(&mut stream).await;
-        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
-        stream.write_all(answer).await.unwrap();
+        // VIPER-PATCH(connect-auth-hook): every request of the tunnel, so a
+        // pooled tunnel serves the next.
+        while read_head(&mut stream).await.is_some() {
+            let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+            stream.write_all(answer).await.unwrap();
+        }
+        break;
     }
     let _ = proxy.1.send(number);
 }
@@ -222,4 +229,170 @@ async fn an_unused_connection_closes_30_seconds_after_the_407() {
     assert_eq!(proxy.closed.recv().await, Some(0));
     assert!(start.elapsed() >= Duration::from_secs(30));
     drop(kept);
+}
+
+// VIPER-PATCH(proxy-guard-slot): a guard held in a kept connection's slot
+// drops once, when its socket closes, whichever request holds it then.
+
+/// Counts its drops.
+struct Dropped(Arc<AtomicUsize>);
+
+impl Drop for Dropped {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// The kept connection of a 407 to a tunnel to `host` and its slot, with a
+/// counted guard held in it.
+async fn guarded(client: &Client, host: &str) -> (ProxyConnection, GuardSlot, Arc<AtomicUsize>) {
+    let url = format!("http://{host}/");
+    let error = client.get(url).force_tunnel(true).send().await.unwrap_err();
+    let failure = proxy_failure(&error);
+    let (kept, slot) = (failure.connection().unwrap(), failure.guard_slot().unwrap());
+    let drops = Arc::new(AtomicUsize::new(0));
+    slot.hold(Box::new(Dropped(Arc::clone(&drops))));
+    (kept, slot, drops)
+}
+
+/// Waits up to 10 seconds for `drops` to reach `count`.
+async fn dropped(drops: &AtomicUsize, count: usize) {
+    let waiting = async {
+        while drops.load(Ordering::SeqCst) < count {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .unwrap();
+    assert_eq!(drops.load(Ordering::SeqCst), count);
+}
+
+#[tokio::test]
+async fn a_kept_connections_slot_names_its_socket_and_drops_with_its_handle() {
+    let proxy = proxy(CHALLENGE).await;
+    let (kept, slot, drops) = guarded(&client(&proxy), "origin.test").await;
+    let (local, peer) = slot.addresses().expect("the socket's addresses");
+    assert_eq!(format!("http://{peer}"), proxy.url);
+    assert!(local.ip().is_loopback());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(drops.load(Ordering::SeqCst), 0, "held while kept");
+    drop(kept);
+    dropped(&drops, 1).await;
+}
+
+#[tokio::test]
+async fn a_retry_on_the_kept_connection_holds_its_guard_until_the_tunnel_closes() {
+    let proxy = proxy(CHALLENGE).await;
+    let client = client(&proxy);
+    let (kept, _slot, drops) = guarded(&client, "origin.test").await;
+    assert_eq!(retry(&client, "origin.test", kept).await, "ok");
+    assert_eq!(connections(&proxy), [0, 0]);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(drops.load(Ordering::SeqCst), 0, "the tunnel is pooled");
+    drop(client);
+    dropped(&drops, 1).await;
+}
+
+#[tokio::test]
+async fn a_kept_connection_the_proxy_closed_drops_its_guard_at_the_retry() {
+    let mut proxy = proxy_closing(CHALLENGE, true).await;
+    let client = client(&proxy);
+    let (kept, _slot, drops) = guarded(&client, "origin.test").await;
+    let closed = tokio::time::timeout(Duration::from_secs(10), proxy.closed.recv());
+    assert_eq!(closed.await.unwrap(), Some(0));
+    assert_eq!(retry(&client, "origin.test", kept.clone()).await, "ok");
+    assert_eq!(connections(&proxy), [0, 1], "a new connection");
+    dropped(&drops, 1).await;
+    drop(kept);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unused_connections_guard_drops_30_seconds_after_the_407() {
+    let proxy = proxy(CHALLENGE).await;
+    let (kept, _slot, drops) = guarded(&client(&proxy), "origin.test").await;
+    tokio::time::sleep(Duration::from_secs(29)).await;
+    assert_eq!(drops.load(Ordering::SeqCst), 0, "held at 29 s");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(drops.load(Ordering::SeqCst), 1, "dropped at 30 s");
+    drop(kept);
+}
+
+// VIPER-PATCH(connect-auth-hook): the hook is asked once per `CONNECT`
+// written, and its value goes on it; a pooled tunnel asks nothing.
+
+/// A hook answering `credentials()`'s value, counting its calls.
+fn hook(calls: &Arc<AtomicUsize>) -> Arc<dyn Fn() -> Option<HeaderValue> + Send + Sync> {
+    let calls = Arc::clone(calls);
+    Arc::new(move || {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Some(HeaderValue::from_static("Basic dXNlcjpwYXNz"))
+    })
+}
+
+/// Each `CONNECT`'s `Proxy-Authorization`, in order.
+fn authorizations(proxy: &Proxy) -> Vec<Option<String>> {
+    let heads = proxy.heads.lock().unwrap();
+    let field = |head: &String| {
+        head.lines().find_map(|line| {
+            let (name, value) = line.split_once(": ")?;
+            name.eq_ignore_ascii_case("proxy-authorization")
+                .then(|| value.to_owned())
+        })
+    };
+    heads.iter().map(|(_, head)| field(head)).collect()
+}
+
+#[tokio::test]
+async fn the_hook_is_asked_once_per_connect_and_a_pooled_tunnel_asks_nothing() {
+    let proxy = proxy(CHALLENGE).await;
+    let client = client(&proxy);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let url = "http://origin.test/";
+    let first = client
+        .get(url)
+        .force_tunnel(true)
+        .connect_auth(hook(&calls));
+    assert_eq!(first.send().await.unwrap().text().await.unwrap(), "ok");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // Not part of the key: a request without the hook takes the tunnel.
+    let second = client.get(url).force_tunnel(true);
+    assert_eq!(second.send().await.unwrap().text().await.unwrap(), "ok");
+    let third = client
+        .get(url)
+        .force_tunnel(true)
+        .connect_auth(hook(&calls));
+    assert_eq!(third.send().await.unwrap().text().await.unwrap(), "ok");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "no CONNECT, no call");
+    let value = Some("Basic dXNlcjpwYXNz".to_owned());
+    assert_eq!(authorizations(&proxy), [value]);
+    assert_eq!(connections(&proxy), [0]);
+}
+
+#[tokio::test]
+async fn the_hook_answers_the_connect_on_the_kept_connection() {
+    let proxy = proxy(CHALLENGE).await;
+    let client = client(&proxy);
+    let kept = challenged(&client, "origin.test").await.unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let request = client.get("http://origin.test/").force_tunnel(true);
+    let request = request.proxy_connection(kept).connect_auth(hook(&calls));
+    assert_eq!(request.send().await.unwrap().text().await.unwrap(), "ok");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(connections(&proxy), [0, 0], "on the kept connection");
+    let value = Some("Basic dXNlcjpwYXNz".to_owned());
+    assert_eq!(authorizations(&proxy), [None, value]);
+}
+
+#[tokio::test]
+async fn the_hooks_value_replaces_the_connect_fields_credentials() {
+    let proxy = proxy(CHALLENGE).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let stale = HeaderValue::from_static("Basic c3RhbGU6b2xk");
+    let fields = HeaderMap::from_iter([(http::header::PROXY_AUTHORIZATION, stale)]);
+    let request = client(&proxy).get("http://origin.test/").force_tunnel(true);
+    let request = request.connect_headers(fields).connect_auth(hook(&calls));
+    assert_eq!(request.send().await.unwrap().text().await.unwrap(), "ok");
+    let value = Some("Basic dXNlcjpwYXNz".to_owned());
+    assert_eq!(authorizations(&proxy), [value]);
 }

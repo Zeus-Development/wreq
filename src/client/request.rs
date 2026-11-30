@@ -26,7 +26,8 @@ use super::{
     future::Pending,
     layer::{
         // VIPER-PATCH(request-connect-fields): a tunnel's `CONNECT` fields.
-        config::{ConnectFields, DefaultHeaders, RequestOptions, VersionFields},
+        // VIPER-PATCH(connect-auth-hook): the `CONNECT`'s credentials hook.
+        config::{ConnectAuth, ConnectFields, DefaultHeaders, RequestOptions, VersionFields},
         timeout::TimeoutOptions,
     },
 };
@@ -862,6 +863,29 @@ impl RequestBuilder {
         if let Ok(ref mut req) = self.request {
             let options = req.config_mut::<RequestOptions>().get_or_insert_default();
             options.proxy_connection = Some(connection);
+        }
+        self
+    }
+
+    // VIPER-PATCH(connect-auth-hook): a browser makes a proxy's credentials
+    // for each `CONNECT` it really writes (a Digest nonce count, RFC 7616
+    // section 3.4) and reuses its pooled tunnels without one.
+    /// Asks `hook` for the `Proxy-Authorization` of this request's tunnel
+    /// each time a `CONNECT` is written for it, over HTTP/1.1 on a new
+    /// connection or one a 407 left open, or as an HTTP/2 stream, and never
+    /// when a pooled tunnel serves the request. Its value takes the place of
+    /// any other `Proxy-Authorization` of the `CONNECT` (the proxy's own, or
+    /// [`connect_headers`](Self::connect_headers)'), in the order
+    /// [`connect_order`](Self::connect_order) gives it; `None` leaves that
+    /// one. Not part of the pool key. A request that is forwarded by the
+    /// proxy, goes through a SOCKS proxy or goes direct never asks it.
+    pub fn connect_auth(
+        mut self,
+        hook: std::sync::Arc<dyn Fn() -> Option<HeaderValue> + Send + Sync>,
+    ) -> RequestBuilder {
+        if let Ok(ref mut req) = self.request {
+            let options = req.config_mut::<RequestOptions>().get_or_insert_default();
+            options.connect_auth = Some(ConnectAuth(hook));
         }
         self
     }

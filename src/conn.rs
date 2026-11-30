@@ -90,6 +90,10 @@ pin_project! {
         // VIPER-PATCH(h2-lock-notice): a connector layer's notice, called
         // once the pool's HTTP/2 lock of the connection's key is its.
         on_h2_lock: Option<Box<dyn FnOnce() + Send + Sync>>,
+        // VIPER-PATCH(proxy-guard-slot): the slot of the proxy socket the
+        // connection is made over, when that socket outlives it; dropped
+        // after the stream.
+        held: Option<proxy::slot::Held>,
     }
 }
 
@@ -125,6 +129,24 @@ impl Conn {
     /// replaces the first.
     pub fn on_h2_lock(mut self, notice: impl FnOnce() + Send + Sync + 'static) -> Conn {
         self.on_h2_lock = Some(Box::new(notice));
+        self
+    }
+}
+
+// VIPER-PATCH(proxy-guard-slot): a connector layer counting sockets reaches
+// the slot of a proxy socket that outlives the connection made over it.
+impl Conn {
+    /// The slot of the connection to the proxy this connection is made
+    /// over, when that socket outlives it: the HTTP/2 connection to the
+    /// proxy its tunnel is a stream of, or the connection a 407 left open
+    /// that its retry took; `None` otherwise. A guard held in it drops when
+    /// that socket closes.
+    pub fn guard_slot(&self) -> Option<proxy::slot::GuardSlot> {
+        self.held.as_ref().map(proxy::slot::Held::slot)
+    }
+
+    pub(crate) fn held(mut self, held: Option<proxy::slot::Held>) -> Conn {
+        self.held = held;
         self
     }
 }

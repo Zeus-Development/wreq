@@ -197,6 +197,7 @@ where
                 new_connection,   // VIPER-PATCH(connection-reuse)
                 connect_fields,   // VIPER-PATCH(request-connect-fields)
                 proxy_connection, // VIPER-PATCH(connect-407-retry)
+                connect_auth,     // VIPER-PATCH(connect-auth-hook)
             } = RequestConfig::<RequestOptions>::remove(req.extensions_mut()).unwrap_or_default();
             this.config.new_connection = new_connection; // VIPER-PATCH(connection-reuse)
 
@@ -211,6 +212,7 @@ where
             let (tls, socket) = (tls_options, socket_bind_options);
             ConnectionDescriptor::new(uri, group, proxy, version, tls, socket, connect_fields)
                 .with_proxy_connection(proxy_connection) // VIPER-PATCH(connect-407-retry)
+                .with_connect_auth(connect_auth) // VIPER-PATCH(connect-auth-hook)
         };
 
         Box::pin(this.send_request(req, descriptor).map_err(Into::into))
