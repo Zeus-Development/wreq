@@ -77,6 +77,7 @@ entry takes `wreq-proto` from the branch `viper/wreq-proto-0.2.6`.
 | `connect-head-fields` | a request may set the order and case of the fields of its tunnel's `CONNECT` head (`RequestBuilder::connect_order`), `Host` among them, part of its tunnel's key, so a client writes that head as a browser does; over HTTP/2 the order holds and names stay lower case (RFC 9113 section 8.2.1) | none | fork: `tests/viper_connect_head.rs`, `tests/viper_h2_proxy.rs`; Viper: `viper-net::proxy_connect a_policys_connect_plan_is_written_in_its_order_and_case` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `proxy-hello-options` | the hello to an HTTPS proxy carries the per-connection options of an origin's (SNI and hostname settings, ECH GREASE, the AES override, ALPS with its code point, the key shares and, with `trust-anchors`, the trust anchor IDs), so a client's proxy hello is the one its origin hellos are; the proxy's ALPN and the origin's session stay apart | none | fork: `tests/viper_hello_options.rs`; Viper: `viper-net::proxy_https a_proxys_hello_carries_the_profiles_per_connection_options` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `trust-anchors` | `TlsOptions::trust_anchor_ids` requests trust anchor IDs (draft-ietf-tls-trust-anchor-ids) in every hello, an origin's or a proxy's, through BoringSSL's `SSL_set1_requested_trust_anchors`; an empty or longer-than-255-byte ID fails the connector's build | none | fork: `tests/viper_hello_options.rs`; Viper: `viper-net::wreq_pin a_hello_requests_the_trust_anchor_ids_of_its_options` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
+| `grease-sigalgs` | `TlsOptions::grease_sigalgs_enabled` puts one GREASE value (RFC 8701) first in every hello's `signature_algorithms`, an origin's or a proxy's, through the switch Viper's btls-sys branch (`viper/btls-sys-0.5.6`, patch `mldsa-grease-sigalgs`) adds to BoringSSL, apart from `grease_enabled`; off or unset, the list is as before | none | fork: `tests/viper_grease_sigalgs.rs`; Viper: `viper-net::transport_sigalgs grease_comes_first_then_the_sigalgs_list_in_its_order` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `preconnect-connect-fields` | `Client::preconnect_with_connect_fields` opens connections ahead with the tunnel fields and order a request sets (`connect_headers`, `connect_order`), so a preconnected tunnel is keyed and written as that request's and the request takes it | none | fork: `tests/viper_h2_proxy.rs`; Viper: `viper-net::wreq_pin a_preconnected_tunnel_with_connect_fields_serves_the_request` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `negotiated-alpn` | `Conn::negotiated_h2` tells a connector layer whether a connection it made negotiated HTTP/2 through ALPN (RFC 7301), so a layer racing connections to one origin can give up the others once one is shared | none | fork: `tests/viper_h2_proxy.rs`; Viper: `viper-net::wreq_pin a_connector_layer_reads_whether_a_connection_negotiated_http2` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `local-port-bind` | a caller may choose each TCP socket's source port (`ClientBuilder::tcp_source_port`): asked with the peer (a proxy's address for a connection through it) and the try number, the port is bound before connect, asked again on `EADDRINUSE` or `EACCES`, and left to the OS once the caller answers `None`; a connector layer reads a connection's local and peer addresses (`Conn::addresses`), so a browser that randomizes source ports per peer can do so and learn when each closes | none | fork: `tests/viper_source_port.rs`; Viper: `viper-net::wreq_pin a_source_port_function_binds_each_socket_before_connect` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
@@ -395,6 +396,19 @@ origin's or a proxy's, through btls-sys's `SSL_set1_requested_trust_anchors`
 at the version wreq links (one `unsafe` call; the library copies the bytes).
 An empty list sends the extension empty; `None`, the default, sends none.
 
+## grease-sigalgs
+
+`TlsOptions::grease_sigalgs_enabled` (`src/tls.rs`), with its builder
+method, sets the switch BoringSSL's upstream commit `29e593e29165` added and
+Viper's btls-sys branch backports: one GREASE value, chosen per connection,
+first in a ClientHello's `signature_algorithms`, apart from
+`grease_enabled`. The connector's build (`src/tls/conn.rs`) calls btls-sys's
+`SSL_CTX_set_grease_sigalgs_enabled` on the context (one `unsafe` call),
+so the hello to an origin and to an HTTPS proxy both carry it. `None`, the
+default, leaves BoringSSL's (off). The switch exists only in that btls-sys
+branch, so `Cargo.toml` takes btls-sys from it for this branch's own builds
+and Viper's `[patch.crates-io]` entry does the same for Viper's.
+
 ## preconnect-connect-fields
 
 `Client::preconnect` (`src/client.rs`, the patches `pool-preconnect` and
@@ -647,3 +661,4 @@ changes.
 | WREQ-PROXY-CONN-1 | the last commit of this range | the patches `connect-407-retry`, `h2-proxy-profile` and `h2-proxy-addresses` |
 | WREQ-SUPERSEDED-2 | the last commit of this range | the patch `h2-lock-notice` and the follow-up of `connect-superseded` |
 | WREQ-PROXY-PORT-LIFETIME-1 | the last commit of this range | the patches `kept-407-liveness`, `proxy-guard-slot` and `connect-auth-hook` |
+| BORINGSSL-SIGALGS-1 | the last commit of this range | the patch `grease-sigalgs` |

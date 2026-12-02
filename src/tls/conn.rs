@@ -71,6 +71,15 @@ fn set_requested_trust_anchors(ssl: &mut SslRef, ids: &[u8]) -> Result<(), Error
     }
 }
 
+// VIPER-PATCH(grease-sigalgs): sets BoringSSL's switch for a GREASE value
+// first in signature_algorithms (RFC 8701) on the context being built.
+#[allow(unsafe_code)]
+fn set_grease_sigalgs(connector: &mut btls::ssl::SslConnectorBuilder, enabled: bool) {
+    // SAFETY: `connector` holds a live SSL_CTX that nothing else uses while
+    // it is built; the call sets one flag of it.
+    unsafe { btls_sys::SSL_CTX_set_grease_sigalgs_enabled(connector.as_ptr(), i32::from(enabled)) }
+}
+
 fn key_index() -> Result<Index<Ssl, Key>, ErrorStack> {
     static IDX: LazyLock<Result<Index<Ssl, Key>, ErrorStack>> = LazyLock::new(Ssl::new_ex_index);
     IDX.clone()
@@ -466,6 +475,12 @@ impl TlsConnectorBuilder {
 
         // Set TLS grease options
         set_option!(opts, grease_enabled, connector, set_grease_enabled);
+
+        // VIPER-PATCH(grease-sigalgs): a GREASE value first in the
+        // signature algorithms, apart from the GREASE above.
+        if let Some(enabled) = opts.grease_sigalgs_enabled {
+            set_grease_sigalgs(&mut connector, enabled);
+        }
 
         // Set TLS permute extensions options
         set_option!(opts, permute_extensions, connector, set_permute_extensions);

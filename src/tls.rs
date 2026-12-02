@@ -207,6 +207,15 @@ pub struct TlsOptions {
     /// **Default:** `None` (implementation default)
     pub grease_enabled: Option<bool>,
 
+    // VIPER-PATCH(grease-sigalgs): the GREASE signature algorithm switch.
+    /// Whether one GREASE value ([RFC 8701](https://datatracker.ietf.org/doc/html/rfc8701))
+    /// is sent first in the ClientHello's `signature_algorithms` extension,
+    /// apart from [`grease_enabled`](Self::grease_enabled), through the
+    /// switch Viper's btls-sys branch adds to BoringSSL.
+    ///
+    /// **Default:** `None` (BoringSSL's: off)
+    pub grease_sigalgs_enabled: Option<bool>,
+
     /// Enables OCSP stapling for the connection.
     ///
     /// **Default:** `false`
@@ -387,6 +396,17 @@ impl TlsOptionsBuilder {
         T: Into<Option<bool>>,
     {
         self.config.grease_enabled = enabled.into();
+        self
+    }
+
+    // VIPER-PATCH(grease-sigalgs): see `TlsOptions::grease_sigalgs_enabled`.
+    /// Sets whether a GREASE value leads the signature algorithms.
+    #[inline]
+    pub fn grease_sigalgs_enabled<T>(mut self, enabled: T) -> Self
+    where
+        T: Into<Option<bool>>,
+    {
+        self.config.grease_sigalgs_enabled = enabled.into();
         self
     }
 
@@ -581,6 +601,8 @@ impl Default for TlsOptions {
             enable_ech_grease: false,
             permute_extensions: None,
             grease_enabled: None,
+            // VIPER-PATCH(grease-sigalgs): the library's (off).
+            grease_sigalgs_enabled: None,
             enable_ocsp_stapling: false,
             enable_signed_cert_timestamps: false,
             record_size_limit: None,

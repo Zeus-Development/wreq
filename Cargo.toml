@@ -356,3 +356,10 @@ path = "examples/unix_socket.rs"
 name = "rt"
 path = "examples/rt.rs"
 required-features = ["compio-rt"]
+
+# VIPER-PATCH(grease-sigalgs): this branch's own builds and tests take
+# btls-sys from Viper's branch viper/btls-sys-0.5.6, whose BoringSSL has
+# SSL_CTX_set_grease_sigalgs_enabled (its patch mldsa-grease-sigalgs); a
+# dependent's own [patch.crates-io] entry does the same for its build.
+[patch.crates-io]
+btls-sys = { git = "https://github.com/Zeus-Development/wreq", rev = "124d063d5ad9ec52f2c5c92292df64ef24e7d269" }
