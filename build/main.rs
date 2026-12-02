@@ -479,6 +479,11 @@ fn ensure_patches_applied(config: &Config) -> io::Result<()> {
     println!("cargo:warning=applying windows cross compile patch to boringssl");
     apply_patch(config, "boringssl-windows.patch")?;
 
+    // VIPER-PATCH(mldsa-grease-sigalgs): ML-DSA and GREASE signature
+    // algorithms, backported from upstream BoringSSL (PATCHES.md).
+    println!("cargo:warning=applying ML-DSA and GREASE signature algorithms patch to boringssl");
+    apply_patch(config, "viper-mldsa-grease-sigalgs.patch")?;
+
     if config.features.underscore_wildcards {
         println!("cargo:warning=applying underscore wildcards patch to boringssl");
         apply_patch(config, "underscore-wildcards.patch")?;

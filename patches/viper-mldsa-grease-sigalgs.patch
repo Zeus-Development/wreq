@@ -1,0 +1,271 @@
+VIPER-PATCH(mldsa-grease-sigalgs): ML-DSA signature algorithms and a GREASE
+signature algorithm in libssl, backported from upstream BoringSSL to the
+BoringSSL this crate vendors (91a66a59), which already has ML-DSA keys in EVP:
+
+- cb784dc9e613 "Add ML-DSA support to X.509": X.509 signatures with ML-DSA
+  keys (RFC 9881), so a certificate chain signed with ML-DSA verifies.
+- 4a3cda40b965 "Support ML-DSA in libssl": SSL_SIGN_ML_DSA_44/65/87
+  (0x0904-0x0906, TLS 1.3 only), named mldsa44/mldsa65/mldsa87 in the
+  sigalgs-list syntax, verified in CertificateVerify.
+- 29e593e29165 "Add GREASE for signature_algorithms":
+  SSL_CTX_set_grease_sigalgs_enabled puts one GREASE value (RFC 8701) first
+  in a ClientHello's signature_algorithms; off by default, and apart from
+  SSL_CTX_set_grease_enabled (upstream folds the two in 558e6eef5d7c, which
+  this patch does not take).
+
+Applied after btls's own patches. Licence: upstream BoringSSL's (Apache-2.0).
+
+diff --git a/crypto/evp/internal.h b/crypto/evp/internal.h
+index f22aa4b..645aa98 100644
+--- a/crypto/evp/internal.h
++++ b/crypto/evp/internal.h
+@@ -286,6 +286,9 @@ inline auto GetDefaultEVPAlgorithms() {
+       EVP_pkey_ed25519(),
+       EVP_pkey_rsa(),
+       EVP_pkey_x25519(),
++      EVP_pkey_ml_dsa_44(),
++      EVP_pkey_ml_dsa_65(),
++      EVP_pkey_ml_dsa_87(),
+       // TODO(crbug.com/438761503): Remove DSA from this set, after callers that
+       // need DSA pass in |EVP_pkey_dsa| explicitly.
+       EVP_pkey_dsa(),
+diff --git a/crypto/obj/obj_xref.cc b/crypto/obj/obj_xref.cc
+index a322a3f..52120f6 100644
+--- a/crypto/obj/obj_xref.cc
++++ b/crypto/obj/obj_xref.cc
+@@ -47,6 +47,9 @@ static const nid_triple kTriples[] = {
+     // digest "undef" indicates the caller should handle this explicitly.
+     {NID_rsassaPss, NID_undef, NID_rsaEncryption},
+     {NID_ED25519, NID_undef, NID_ED25519},
++    {NID_ML_DSA_44, NID_undef, NID_ML_DSA_44},
++    {NID_ML_DSA_65, NID_undef, NID_ML_DSA_65},
++    {NID_ML_DSA_87, NID_undef, NID_ML_DSA_87},
+ };
+ 
+ int OBJ_find_sigid_algs(int sign_nid, int *out_digest_nid, int *out_pkey_nid) {
+diff --git a/crypto/x509/algorithm.cc b/crypto/x509/algorithm.cc
+index f6b3da7..425ff39 100644
+--- a/crypto/x509/algorithm.cc
++++ b/crypto/x509/algorithm.cc
+@@ -57,9 +57,24 @@ int x509_digest_sign_algorithm(EVP_MD_CTX *ctx, X509_ALGOR *algor) {
+     }
+   }
+ 
+-  if (EVP_PKEY_id(pkey) == EVP_PKEY_ED25519) {
+-    return X509_ALGOR_set0(algor, OBJ_nid2obj(NID_ED25519), V_ASN1_UNDEF,
+-                           nullptr);
++  // Check for signing algorithms with an internal hash.
++  ASN1_OBJECT *algo_obj = nullptr;
++  switch (EVP_PKEY_id(pkey)) {
++    case EVP_PKEY_ED25519:
++      algo_obj = OBJ_nid2obj(NID_ED25519);
++      break;
++    case EVP_PKEY_ML_DSA_44:
++      algo_obj = OBJ_nid2obj(NID_ML_DSA_44);
++      break;
++    case EVP_PKEY_ML_DSA_65:
++      algo_obj = OBJ_nid2obj(NID_ML_DSA_65);
++      break;
++    case EVP_PKEY_ML_DSA_87:
++      algo_obj = OBJ_nid2obj(NID_ML_DSA_87);
++      break;
++  }
++  if (algo_obj != nullptr) {
++    return X509_ALGOR_set0(algor, algo_obj, V_ASN1_UNDEF, nullptr);
+   }
+ 
+   // Default behavior: look up the OID for the algorithm/hash pair and encode
+@@ -115,7 +130,10 @@ int x509_digest_verify_init(EVP_MD_CTX *ctx, const X509_ALGOR *sigalg,
+     if (sigalg_nid == NID_rsassaPss) {
+       return x509_rsa_pss_to_ctx(ctx, sigalg, pkey);
+     }
+-    if (sigalg_nid == NID_ED25519) {
++    if (sigalg_nid == NID_ED25519 || sigalg_nid == NID_ML_DSA_44 ||
++        sigalg_nid == NID_ML_DSA_65 || sigalg_nid == NID_ML_DSA_87) {
++      // These algorithms require that parameters be absent (Ed25519: RFC 8410
++      // section 3, ML-DSA: RFC 9881 section 2).
+       if (sigalg->parameter != nullptr) {
+         OPENSSL_PUT_ERROR(X509, X509_R_INVALID_PARAMETER);
+         return 0;
+diff --git a/include/openssl/ssl.h b/include/openssl/ssl.h
+index dd81949..abc6a95 100644
+--- a/include/openssl/ssl.h
++++ b/include/openssl/ssl.h
+@@ -1145,6 +1145,9 @@ OPENSSL_EXPORT int SSL_set_ocsp_response(SSL *ssl, const uint8_t *response,
+ #define SSL_SIGN_RSA_PSS_RSAE_SHA384 0x0805
+ #define SSL_SIGN_RSA_PSS_RSAE_SHA512 0x0806
+ #define SSL_SIGN_ED25519 0x0807
++#define SSL_SIGN_ML_DSA_44 0x0904
++#define SSL_SIGN_ML_DSA_65 0x0905
++#define SSL_SIGN_ML_DSA_87 0x0906
+ 
+ // SSL_SIGN_RSA_PKCS1_SHA256_LEGACY is a backport of RSASSA-PKCS1-v1_5 with
+ // SHA-256 to TLS 1.3. It is disabled by default and only defined for client
+@@ -5267,6 +5270,12 @@ OPENSSL_EXPORT void SSL_CTX_set_retain_only_sha256_of_client_certs(SSL_CTX *ctx,
+ // GREASE. See RFC 8701.
+ OPENSSL_EXPORT void SSL_CTX_set_grease_enabled(SSL_CTX *ctx, int enabled);
+ 
++// SSL_CTX_set_grease_sigalgs_enabled configures whether sockets on |ctx| should
++// send a GREASE value in signature_algorithms extensions in ClientHello
++// messages. See RFC 8701. (Backport of upstream 29e593e29165.)
++OPENSSL_EXPORT void SSL_CTX_set_grease_sigalgs_enabled(SSL_CTX *ctx,
++                                                       int enabled);
++
+ // SSL_CTX_set_permute_extensions configures whether sockets on |ctx| should
+ // permute extensions. For now, this is only implemented for the ClientHello.
+ OPENSSL_EXPORT void SSL_CTX_set_permute_extensions(SSL_CTX *ctx, int enabled);
+diff --git a/ssl/extensions.cc b/ssl/extensions.cc
+index 1240cc6..2c727d5 100644
+--- a/ssl/extensions.cc
++++ b/ssl/extensions.cc
+@@ -285,6 +285,11 @@ static const uint16_t kVerifySignatureAlgorithms[] = {
+ // algorithms for signing.
+ static const uint16_t kSignSignatureAlgorithms[] = {
+     // List our preferred algorithms first.
++    SSL_SIGN_ML_DSA_44,
++    SSL_SIGN_ML_DSA_65,
++    SSL_SIGN_ML_DSA_87,
++
++    // Classical signature algorithms.
+     SSL_SIGN_ED25519,
+     SSL_SIGN_ECDSA_SECP256R1_SHA256,
+     SSL_SIGN_RSA_PSS_RSAE_SHA256,
+@@ -994,8 +999,16 @@ static bool ext_sigalgs_add_clienthello(const SSL_HANDSHAKE *hs, CBB *out,
+   CBB contents, sigalgs_cbb;
+   if (!CBB_add_u16(out_compressible, TLSEXT_TYPE_signature_algorithms) ||
+       !CBB_add_u16_length_prefixed(out_compressible, &contents) ||
+-      !CBB_add_u16_length_prefixed(&contents, &sigalgs_cbb) ||
+-      !tls12_add_verify_sigalgs(hs, &sigalgs_cbb) ||
++      !CBB_add_u16_length_prefixed(&contents, &sigalgs_cbb)) {
++    return false;
++  }
++  // Add a fake signature algorithm. See RFC 8701.
++  if (hs->ssl->ctx->grease_sigalgs_enabled &&
++      !CBB_add_u16(&sigalgs_cbb,
++                   ssl_get_grease_value(hs, ssl_grease_signature_algorithm))) {
++    return false;
++  }
++  if (!tls12_add_verify_sigalgs(hs, &sigalgs_cbb) ||
+       !CBB_flush(out_compressible)) {
+     return false;
+   }
+diff --git a/ssl/internal.h b/ssl/internal.h
+index c80e565..107497f 100644
+--- a/ssl/internal.h
++++ b/ssl/internal.h
+@@ -1612,7 +1612,8 @@ enum ssl_grease_index_t {
+   ssl_grease_version,
+   ssl_grease_ticket_extension,
+   ssl_grease_ech_config_id,
+-  ssl_grease_last_index = ssl_grease_ech_config_id,
++  ssl_grease_signature_algorithm,
++  ssl_grease_last_index = ssl_grease_signature_algorithm,
+ };
+ 
+ enum tls12_server_hs_state_t {
+@@ -4046,6 +4047,10 @@ struct ssl_ctx_st : public bssl::RefCounted<ssl_ctx_st> {
+   // grease_enabled is whether GREASE (RFC 8701) is enabled.
+   bool grease_enabled : 1;
+ 
++  // grease_sigalgs_enabled controls whether GREASE signature algorithms may be
++  // sent.
++  bool grease_sigalgs_enabled : 1;
++
+   // permute_extensions is whether to permute extensions when sending messages.
+   bool permute_extensions : 1;
+ 
+diff --git a/ssl/ssl_lib.cc b/ssl/ssl_lib.cc
+index 117b9c9..7f69f5b 100644
+--- a/ssl/ssl_lib.cc
++++ b/ssl/ssl_lib.cc
+@@ -396,6 +396,7 @@ ssl_ctx_st::ssl_ctx_st(const SSL_METHOD *ssl_method)
+       signed_cert_timestamps_enabled(false),
+       channel_id_enabled(false),
+       grease_enabled(false),
++      grease_sigalgs_enabled(false),
+       permute_extensions(false),
+       disable_second_keyshare(false),
+       allow_unknown_alpn_protos(false),
+@@ -3152,6 +3153,10 @@ void SSL_CTX_set_grease_enabled(SSL_CTX *ctx, int enabled) {
+   ctx->grease_enabled = !!enabled;
+ }
+ 
++void SSL_CTX_set_grease_sigalgs_enabled(SSL_CTX *ctx, int enabled) {
++  ctx->grease_sigalgs_enabled = !!enabled;
++}
++
+ void SSL_CTX_set_permute_extensions(SSL_CTX *ctx, int enabled) {
+   ctx->permute_extensions = !!enabled;
+ }
+diff --git a/ssl/ssl_privkey.cc b/ssl/ssl_privkey.cc
+index 926d2c0..8a7b4d9 100644
+--- a/ssl/ssl_privkey.cc
++++ b/ssl/ssl_privkey.cc
+@@ -33,8 +33,16 @@
+ BSSL_NAMESPACE_BEGIN
+ 
+ bool ssl_is_key_type_supported(int key_type) {
+-  return key_type == EVP_PKEY_RSA || key_type == EVP_PKEY_EC ||
+-         key_type == EVP_PKEY_ED25519;
++  switch (key_type) {
++    case EVP_PKEY_RSA:
++    case EVP_PKEY_EC:
++    case EVP_PKEY_ED25519:
++    case EVP_PKEY_ML_DSA_44:
++    case EVP_PKEY_ML_DSA_65:
++    case EVP_PKEY_ML_DSA_87:
++      return true;
++  }
++  return false;
+ }
+ 
+ typedef struct {
+@@ -98,6 +106,16 @@ static const SSL_SIGNATURE_ALGORITHM kSignatureAlgorithms[] = {
+     {SSL_SIGN_ED25519, EVP_PKEY_ED25519, NID_undef, nullptr,
+      /*is_rsa_pss=*/false, /*tls12_ok=*/true, /*tls13_ok=*/true,
+      /*client_only=*/false},
++
++    {SSL_SIGN_ML_DSA_44, EVP_PKEY_ML_DSA_44, NID_undef, nullptr,
++     /*is_rsa_pss=*/false, /*tls12_ok=*/false, /*tls13_ok=*/true,
++     /*client_only=*/false},
++    {SSL_SIGN_ML_DSA_65, EVP_PKEY_ML_DSA_65, NID_undef, nullptr,
++     /*is_rsa_pss=*/false, /*tls12_ok=*/false, /*tls13_ok=*/true,
++     /*client_only=*/false},
++    {SSL_SIGN_ML_DSA_87, EVP_PKEY_ML_DSA_87, NID_undef, nullptr,
++     /*is_rsa_pss=*/false, /*tls12_ok=*/false, /*tls13_ok=*/true,
++     /*client_only=*/false},
+ };
+ 
+ static const SSL_SIGNATURE_ALGORITHM *get_signature_algorithm(uint16_t sigalg) {
+@@ -115,8 +133,9 @@ bssl::UniquePtr<EVP_PKEY> ssl_parse_peer_subject_public_key_info(
+   // code elimination, but for now we just specify every algorithm that might be
+   // reachable from libssl.
+   const EVP_PKEY_ALG *const algs[] = {
+-      EVP_pkey_rsa(),     EVP_pkey_ec_p256(), EVP_pkey_ec_p384(),
+-      EVP_pkey_ec_p521(), EVP_pkey_ed25519(),
++      EVP_pkey_rsa(),       EVP_pkey_ec_p256(),   EVP_pkey_ec_p384(),
++      EVP_pkey_ec_p521(),   EVP_pkey_ed25519(),   EVP_pkey_ml_dsa_44(),
++      EVP_pkey_ml_dsa_65(), EVP_pkey_ml_dsa_87(),
+   };
+   return bssl::UniquePtr<EVP_PKEY>(EVP_PKEY_from_subject_public_key_info(
+       spki.data(), spki.size(), algs, std::size(algs)));
+@@ -480,6 +499,9 @@ static const SignatureAlgorithmName kSignatureAlgorithmNames[] = {
+     {SSL_SIGN_RSA_PSS_RSAE_SHA384, "rsa_pss_rsae_sha384"},
+     {SSL_SIGN_RSA_PSS_RSAE_SHA512, "rsa_pss_rsae_sha512"},
+     {SSL_SIGN_ED25519, "ed25519"},
++    {SSL_SIGN_ML_DSA_44, "mldsa44"},
++    {SSL_SIGN_ML_DSA_65, "mldsa65"},
++    {SSL_SIGN_ML_DSA_87, "mldsa87"},
+ };
+ 
+ const char *SSL_get_signature_algorithm_name(uint16_t sigalg,
+@@ -646,6 +668,9 @@ static constexpr struct {
+     {EVP_PKEY_EC, NID_sha384, SSL_SIGN_ECDSA_SECP384R1_SHA384},
+     {EVP_PKEY_EC, NID_sha512, SSL_SIGN_ECDSA_SECP521R1_SHA512},
+     {EVP_PKEY_ED25519, NID_undef, SSL_SIGN_ED25519},
++    {EVP_PKEY_ML_DSA_44, NID_undef, SSL_SIGN_ML_DSA_44},
++    {EVP_PKEY_ML_DSA_65, NID_undef, SSL_SIGN_ML_DSA_65},
++    {EVP_PKEY_ML_DSA_87, NID_undef, SSL_SIGN_ML_DSA_87},
+ };
+ 
+ static bool parse_sigalg_pairs(Array<uint16_t> *out, const int *values,
