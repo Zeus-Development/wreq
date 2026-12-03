@@ -76,6 +76,7 @@ other package, keeps its own version and is not built from this fork.
 | `response-bytes` | an HTTP/1 request whose connection fails before the response head is complete (an end of stream, a failed read or a failed write) learns whether any response byte had arrived, an informational response or part of the head, so a client can tell an unanswered request from a partly answered one when it decides on an automatic retry (RFC 9112 section 9.3.1, RFC 9110 section 9.2.2) | none | fork: `tests/viper_response_bytes.rs`; Viper: `viper-net::resend basic_resends_only_before_any_response_byte` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `h2-informational` | the HTTP/2 client hands each interim (1xx) response, `103 Early Hints` among them, to the request's `on_informational` callback in the order received and before the final response, as the HTTP/1 client does (RFC 9110 section 15.2, RFC 9113 section 8.1) | `adr:net-early-hints` | fork: `tests/viper_h2_informational.rs`; Viper: `viper-net::early_hints http2_early_hints_reach_the_response_in_order` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `h2-priority-order` | the HTTP/2 client sends the requests it holds most urgent first (RFC 9218 section 4.1's urgency; the order sent within one), so their streams open, and their HEADERS frames go out, in that order with ascending ids (RFC 9113 section 5.1.1); and `Http2Options::urgency_priorities` passes http2's per-request HEADERS priority (`h2-stream-priority`) on | `adr:net-h2-priority-order` | fork: `tests/viper_h2_priority_order.rs`; Viper: `viper-net::h2_priority held_requests_are_written_most_urgent_first` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner's approval |
+| `h2-pipe-sent` | the HTTP/2 client pipes each request it sends at once (its body, its response or its error), even when http2's handle is not ready for another, so a request at the server's concurrent stream limit never waits for a free slot to send its body or to learn its connection ended (needed by http2's `h2-open-at-slot`) | `adr:net-h2-limit-order` (closed with it) | fork: `tests/viper_h2_pipe_sent.rs`; Viper: `viper-net::h2_priority a_connection_closing_at_the_limit_has_its_requests_sent_again` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner's approval |
 
 ## header-count-growth
 
@@ -157,6 +158,23 @@ workspace builds http2 from Viper's fork (the branch `viper/http2-0.5.20`,
 its root `Cargo.toml`'s `[patch.crates-io]`); a Viper build takes http2
 from its own entry at the same rev.
 
+## h2-pipe-sent
+
+After sending a request, the HTTP/2 client (`src/proto/http2/client.rs`)
+asks http2's handle whether it may send another. When the answer was
+Pending it kept the request just sent and piped it (its body to the
+stream, its response or error to the caller) only once the handle was
+ready. Upstream, that meant until the request's own stream opened. With
+http2's `h2-open-at-slot` the handle waits for a free slot under the
+server's concurrent stream limit, so a request that took the last slot
+sent no body until another stream closed (a request whose server waits
+for its body never completed), and when the connection ended it was
+dropped with the dispatch ("runtime dropped the dispatch task") instead
+of failing with the connection's error. With the patch the request just
+sent is piped at once, and the client still waits for the handle before
+taking the next request. A request piped before its stream opens sends
+its body once the stream has capacity, after it opens.
+
 ## Rebase procedure
 
 1. A new wreq-proto release gets a new branch, `viper/wreq-proto-<version>`,
@@ -183,4 +201,4 @@ from its own entry at the same rev.
 | NET-RESEND-2 | the last commit of this range | the patch `response-bytes` |
 | WREQ-H2-PRIORITY-1 | the last commit of this range | the patch `h2-informational` |
 | WREQ-FORK-4 | the last commit of this range | the patch `h2-priority-order` |
-| HTTP2-LAZY-STREAM-IDS-1 | the last commit of this range | the workspace's http2 at the http2 branch's `h2-open-at-slot` (no change here) |
+| HTTP2-LAZY-STREAM-IDS-1 | the last commit of this range | the patch `h2-pipe-sent`, and the workspace's http2 at the http2 branch's `h2-open-at-slot` |
