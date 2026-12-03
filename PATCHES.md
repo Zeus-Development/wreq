@@ -183,3 +183,4 @@ from its own entry at the same rev.
 | NET-RESEND-2 | the last commit of this range | the patch `response-bytes` |
 | WREQ-H2-PRIORITY-1 | the last commit of this range | the patch `h2-informational` |
 | WREQ-FORK-4 | the last commit of this range | the patch `h2-priority-order` |
+| HTTP2-LAZY-STREAM-IDS-1 | the last commit of this range | the workspace's http2 at the http2 branch's `h2-open-at-slot` (no change here) |
