@@ -73,6 +73,7 @@ for byte. The upstream commit stays the source of record. Verified on
 | Id | Reason | Register entry | Tests | Licence and upstream attribution | Upstream status |
 | --- | --- | --- | --- | --- | --- |
 | `h2-stream-priority` | each request's HEADERS frame carries its own RFC 9113 section 5.3.2 priority, chosen by the request's RFC 9218 urgency: a weight per urgency, an exclusive flag and a parent rule, in place of the one priority a connection gave every request | `adr:net-h2-priority-order` | fork: `tests/h2-tests/tests/viper_urgency_priorities.rs`; Viper: `viper-net::h2_priority urgency_priorities_set_each_headers_priority_and_parent` | MIT (Viper's own change) | candidate; never offered without the owner's approval |
+| `h2-open-at-slot` | under `urgency_priorities`, a request waits with its caller for a free slot under the server's SETTINGS_MAX_CONCURRENT_STREAMS (RFC 9113 section 5.1.2), so it gets its stream id only then and the caller may hand over its most urgent one first, and each request's HEADERS priority (`h2-stream-priority`) is chosen when the frame is written, as Chrome creates a stream only once it has a slot | `adr:net-h2-limit-order`, `adr:net-h2-pending-parent` (closed by it) | fork: `tests/h2-tests/tests/viper_open_at_slot.rs`; Viper: `viper-net::h2_priority at_the_limit_the_most_urgent_request_takes_the_free_slot_on_the_streams_then_open` | MIT (Viper's own change) | candidate; never offered without the owner's approval |
 
 ## h2-stream-priority
 
@@ -97,6 +98,38 @@ one. A request without an urgency takes the default one. Without the
 option nothing changes: an urgency in a request's extensions is ignored,
 and `headers_stream_dependency` applies as before. Stream ids, the order
 of HEADERS frames and PRIORITY frames are unchanged.
+
+## h2-open-at-slot
+
+http2 gives a stream its id in `send_request` and queues it to open
+(`pending_open`) until the server's concurrent stream limit leaves room.
+`SendRequest::poll_ready` held a handle back only while its last stream
+waited to open, and only when that stream would fill the limit counted
+against the streams already opened, so one poll could hand several
+requests over at the limit, each waiting with its id; and
+`h2-stream-priority` chose each HEADERS frame's parent in `send_request`,
+so a stream that waited could depend on one that had closed by the time
+its frame was written, and a stream not yet written could be a parent.
+Chrome creates a stream, gives it its id and chooses its parent only once
+the limit leaves a slot (Chrome 158 measured by Viper's HTTP2-LAZY-STREAM-IDS-1
+at limits of 2, 4 and 100 streams).
+
+With `client::Builder::urgency_priorities` set:
+- the connection counts the streams waiting to open, and
+  `SendRequest::poll_ready` is Pending while the opened and waiting
+  streams reach the server's advertised limit; it is woken when a sent
+  stream closes, when the server's SETTINGS come and when the connection
+  fails. A stream that takes the last free slot holds its handle until it
+  opens, as one that fills the limit did. Before the server's first
+  SETTINGS no limit applies: the handle takes every request, as before;
+- each request's HEADERS priority, its weight and its `NearestOpen`
+  parent, is chosen when `Prioritize::pop_frame` writes the frame, from
+  the streams written before it and not closed (`Headers::set_priority`
+  keeps the frame's other flags).
+
+Without the option nothing changes. Below the limit the handle takes
+every request at once, and the frames are those `h2-stream-priority`
+wrote.
 
 ## Rebase procedure
 
@@ -124,3 +157,4 @@ of HEADERS frames and PRIORITY frames are unchanged.
 | Viper task | Commit | Change |
 | --- | --- | --- |
 | WREQ-FORK-4 | the last commit of this range | the branch, the base and the patch `h2-stream-priority` |
+| HTTP2-LAZY-STREAM-IDS-1 | the last commit of this range | the patch `h2-open-at-slot` |
