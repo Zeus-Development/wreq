@@ -756,8 +756,15 @@ where
                     // we have to wait for the open to complete before accepting new requests.
                     match self.h2_tx.poll_ready(cx) {
                         Poll::Pending => {
-                            // Save Context
-                            self.fut_ctx = Some(f);
+                            // VIPER-PATCH(h2-pipe-sent): the request just
+                            // sent is piped at once (its body goes once its
+                            // stream has capacity; its response, or its
+                            // error, is delivered), even when the handle is
+                            // not ready for another: with http2's
+                            // `h2-open-at-slot` that waits for a free slot,
+                            // which the request's own body, or the end of
+                            // its connection, may never bring.
+                            self.poll_pipe(f, cx);
                             return Poll::Pending;
                         }
                         Poll::Ready(Ok(())) => (),
