@@ -1,6 +1,9 @@
 use super::*;
 use crate::tracing;
 
+// VIPER-PATCH(h2-open-at-slot): the tasks waiting for a free slot.
+use std::task::{Context, Waker};
+
 #[derive(Debug)]
 pub(super) struct Counts {
     /// Acting as a client or server. This allows us to track which values to
@@ -40,6 +43,13 @@ pub(super) struct Counts {
     /// Total number of locally reset streams due to protocol error across the
     /// lifetime of the connection.
     num_local_error_reset_streams: usize,
+
+    // VIPER-PATCH(h2-open-at-slot): whether a new stream waits for a free
+    // slot under the server's limit (with `urgency_priorities`), whether the
+    // server's SETTINGS are in, and the tasks waiting for a slot.
+    slot_gate: bool,
+    remote_settings: bool,
+    slot_tasks: Vec<Waker>,
 }
 
 impl Counts {
@@ -57,6 +67,10 @@ impl Counts {
             num_remote_reset_streams: 0,
             max_local_error_reset_streams: config.local_max_error_reset_streams,
             num_local_error_reset_streams: 0,
+            // VIPER-PATCH(h2-open-at-slot): only with `urgency_priorities`.
+            slot_gate: config.urgency_priorities.is_some(),
+            remote_settings: false,
+            slot_tasks: Vec::new(),
         }
     }
 
@@ -115,6 +129,37 @@ impl Counts {
         // Increment the number of remote initiated streams
         self.num_recv_streams += 1;
         stream.is_counted = true;
+    }
+
+    // VIPER-PATCH(h2-open-at-slot): RFC 9113 section 5.1.2's limit, applied
+    // when a request is handed over, as Chrome creates a stream only once it
+    // has a slot: whether one more stream, after the `pending` ones waiting
+    // to open, fits under the server's advertised limit. Before the server's
+    // SETTINGS no limit applies, and without the gate this is always true.
+    pub fn has_send_slot(&self, pending: usize) -> bool {
+        !self.slot_gate
+            || !self.remote_settings
+            || self.num_send_streams + pending < self.max_send_streams
+    }
+
+    // VIPER-PATCH(h2-open-at-slot): a task waits for a free slot; it is woken
+    // when a sent stream closes, the server's SETTINGS come or the
+    // connection fails.
+    pub fn wait_send_slot(&mut self, cx: &Context) {
+        if !self
+            .slot_tasks
+            .iter()
+            .any(|task| task.will_wake(cx.waker()))
+        {
+            self.slot_tasks.push(cx.waker().clone());
+        }
+    }
+
+    // VIPER-PATCH(h2-open-at-slot): wakes every task waiting for a slot.
+    pub fn notify_send_slot(&mut self) {
+        for task in self.slot_tasks.drain(..) {
+            task.wake();
+        }
     }
 
     /// Returns true if the send stream concurrency can be incremented
@@ -186,6 +231,9 @@ impl Counts {
             None if is_initial => self.max_send_streams = usize::MAX,
             None => {}
         }
+        // VIPER-PATCH(h2-open-at-slot): the server's limit now applies.
+        self.remote_settings = true;
+        self.notify_send_slot();
     }
 
     /// Run a block of code that could potentially transition a stream's state.
@@ -264,6 +312,8 @@ impl Counts {
             assert!(self.num_send_streams > 0);
             self.num_send_streams -= 1;
             stream.is_counted = false;
+            // VIPER-PATCH(h2-open-at-slot): a slot is free.
+            self.notify_send_slot();
         } else {
             assert!(self.num_recv_streams > 0);
             self.num_recv_streams -= 1;

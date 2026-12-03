@@ -372,6 +372,13 @@ impl Headers {
         self.stream_dep = Some(stream_dep);
     }
 
+    // VIPER-PATCH(h2-open-at-slot): sets the stream dependency and the
+    // PRIORITY flag, keeping the other flags (END_STREAM among them).
+    pub(crate) fn set_priority(&mut self, stream_dep: StreamDependency) {
+        self.flags.0 |= PRIORITY;
+        self.stream_dep = Some(stream_dep);
+    }
+
     /// Whether it has status 1xx
     pub(crate) fn is_informational(&self) -> bool {
         self.header_block.pseudo.is_informational()

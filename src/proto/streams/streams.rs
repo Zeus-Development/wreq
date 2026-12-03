@@ -20,7 +20,7 @@ use crate::{
     codec::{Codec, SendError, UserError},
     ext::Protocol,
     // VIPER-PATCH(h2-stream-priority): the request priority types.
-    ext::{Urgency, UrgencyParent, UrgencyPriorities},
+    ext::{Urgency, UrgencyPriorities},
     frame::{self, Frame, Reason},
     proto,
     proto::{peer, Error, Initiator, Open, Peer, WindowSize},
@@ -100,10 +100,9 @@ struct Inner {
     /// Priority of the headers stream
     priorities: Option<Priorities>,
 
-    // VIPER-PATCH(h2-stream-priority): each request's own priority, and the
-    // streams it opened with their urgency, oldest first, for its parent.
+    // VIPER-PATCH(h2-stream-priority): each request's own priority (chosen
+    // as its HEADERS is written: VIPER-PATCH(h2-open-at-slot)).
     urgency_priorities: Option<UrgencyPriorities>,
-    opened: Vec<(StreamId, Urgency)>,
 }
 
 #[derive(Debug)]
@@ -315,10 +314,11 @@ where
         }
 
         // VIPER-PATCH(h2-stream-priority): the request's own priority, if
-        // the connection signals one per request.
-        let dependency = me
-            .urgency_dependency(stream_id, urgency.unwrap_or_default())
-            .or(me.headers_stream_dependency);
+        // the connection signals one per request; VIPER-PATCH(h2-open-at-slot):
+        // chosen as its HEADERS is written (`Prioritize::pop_frame`).
+        let urgency = me.urgency_priorities.map(|_| urgency.unwrap_or_default());
+        let dependency = me.headers_stream_dependency;
+        stream.urgency = urgency;
 
         // Convert the message
         let headers = client::Peer::convert_send_message(
@@ -327,7 +327,7 @@ where
             protocol,
             end_of_stream,
             me.headers_pseudo_order.clone(),
-            dependency, // VIPER-PATCH(h2-stream-priority): the request's own.
+            dependency, // VIPER-PATCH(h2-stream-priority): replaced when written.
         )?;
 
         let mut stream = me.store.insert(stream.id, stream);
@@ -357,7 +357,10 @@ where
         // the lock, so it can't.
         me.refs += 1;
 
-        let is_full = me.counts.next_send_stream_will_reach_capacity();
+        let is_full = me.counts.next_send_stream_will_reach_capacity()
+            // VIPER-PATCH(h2-open-at-slot): or this stream took the last free
+            // slot, so the handle waits for it to open before the next.
+            || !me.counts.has_send_slot(me.actions.send.num_pending_open());
         Ok((
             StreamRef {
                 opaque: OpaqueStreamRef::new(self.inner.clone(), &mut stream),
@@ -458,29 +461,6 @@ impl<B> DynStreams<'_, B> {
 }
 
 impl Inner {
-    // VIPER-PATCH(h2-stream-priority): RFC 9113 section 5.3.1's dependency
-    // and section 5.3.2's weight of a new stream `id` of `urgency`, under
-    // the connection's `UrgencyPriorities`; a stream no longer stored or
-    // closed is no parent.
-    fn urgency_dependency(&mut self, id: StreamId, urgency: Urgency) -> Option<StreamDependency> {
-        let priorities = self.urgency_priorities?;
-        let parent = match priorities.parent {
-            UrgencyParent::Root => StreamId::ZERO,
-            UrgencyParent::NearestOpen => {
-                let store = &mut self.store;
-                self.opened.retain(|(open, _)| {
-                    store.find_mut(open).map_or(false, |s| !s.state.is_closed())
-                });
-                let above = self.opened.iter().filter(|(_, at)| *at <= urgency);
-                let parent = above.max_by_key(|(_, at)| *at).map(|(open, _)| *open);
-                self.opened.push((id, urgency));
-                parent.unwrap_or(StreamId::ZERO)
-            }
-        };
-        let weight = priorities.weights[usize::from(urgency.value())];
-        Some(StreamDependency::new(parent, weight, priorities.exclusive))
-    }
-
     fn new(peer: peer::Dyn, config: Config) -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Inner {
             counts: Counts::new(peer, &config),
@@ -497,7 +477,6 @@ impl Inner {
             priorities: config.priorities,
             // VIPER-PATCH(h2-stream-priority): each request's own priority.
             urgency_priorities: config.urgency_priorities,
-            opened: Vec::new(),
         }))
     }
 
@@ -812,6 +791,7 @@ impl Inner {
         });
 
         actions.conn_error = Some(err);
+        counts.notify_send_slot(); // VIPER-PATCH(h2-open-at-slot)
 
         last_processed_id
     }
@@ -843,6 +823,7 @@ impl Inner {
         });
 
         actions.conn_error = Some(err);
+        counts.notify_send_slot(); // VIPER-PATCH(h2-open-at-slot)
 
         Ok(())
     }
@@ -970,6 +951,7 @@ impl Inner {
         }
 
         tracing::trace!("Streams::recv_eof");
+        counts.notify_send_slot(); // VIPER-PATCH(h2-open-at-slot)
 
         self.store.for_each(|stream| {
             counts.transition(stream, |counts, stream| {
@@ -1092,6 +1074,15 @@ where
                 stream.wait_send(cx);
                 return Poll::Pending;
             }
+        }
+        // VIPER-PATCH(h2-open-at-slot): with `urgency_priorities`, a new
+        // request waits for a free slot under the server's limit, so it gets
+        // its stream id, and its place in the order, only then, as Chrome
+        // creates a stream (`ActivateCreatedStream`); meanwhile the caller
+        // keeps its requests and may order them.
+        if !me.counts.has_send_slot(me.actions.send.num_pending_open()) {
+            me.counts.wait_send_slot(cx);
+            return Poll::Pending;
         }
         Poll::Ready(Ok(()))
     }

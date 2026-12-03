@@ -644,6 +644,11 @@ impl Send {
         Ok(())
     }
 
+    // VIPER-PATCH(h2-open-at-slot): the streams waiting to open.
+    pub fn num_pending_open(&self) -> usize {
+        self.prioritize.num_pending_open()
+    }
+
     pub fn ensure_next_stream_id(&self) -> Result<StreamId, UserError> {
         self.next_stream_id
             .map_err(|_| UserError::OverflowedStreamId)

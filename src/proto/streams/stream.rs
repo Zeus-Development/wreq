@@ -73,6 +73,10 @@ pub(super) struct Stream {
     /// Set to true when a push is pending for this stream
     pub is_pending_push: bool,
 
+    // VIPER-PATCH(h2-open-at-slot): the request's RFC 9218 urgency, until its
+    // HEADERS is written with the priority it chooses then.
+    pub urgency: Option<crate::ext::Urgency>,
+
     // ===== Fields related to receiving =====
     /// Next node in the accept linked list
     pub next_pending_accept: Option<store::Key>,
@@ -178,6 +182,7 @@ impl Stream {
             is_pending_open: false,
             next_open: None,
             is_pending_push: false,
+            urgency: None, // VIPER-PATCH(h2-open-at-slot): set by send_request.
 
             // ===== Fields related to receiving =====
             next_pending_accept: None,

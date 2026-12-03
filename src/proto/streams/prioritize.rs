@@ -7,6 +7,9 @@ use crate::codec::UserError;
 use crate::codec::UserError::*;
 
 use crate::tracing;
+// VIPER-PATCH(h2-open-at-slot): the request priority types.
+use crate::ext::{Urgency, UrgencyParent, UrgencyPriorities};
+use crate::frame::StreamDependency;
 
 use bytes::buf::Take;
 use std::{
@@ -58,6 +61,13 @@ pub(super) struct Prioritize {
 
     /// The maximum amount of bytes a stream should buffer.
     max_buffer_size: usize,
+
+    // VIPER-PATCH(h2-open-at-slot): the streams waiting in `pending_open`,
+    // and each request's own priority, chosen when its HEADERS is written,
+    // with the streams written so far and their urgency, oldest first.
+    num_pending_open: usize,
+    urgency_priorities: Option<UrgencyPriorities>,
+    opened: Vec<(StreamId, Urgency)>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -103,6 +113,10 @@ impl Prioritize {
             last_opened_id: StreamId::ZERO,
             in_flight_data_frame: InFlightData::Nothing,
             max_buffer_size: config.local_max_buffer_size,
+            // VIPER-PATCH(h2-open-at-slot): each request's own priority.
+            num_pending_open: 0,
+            urgency_priorities: config.urgency_priorities,
+            opened: Vec::new(),
         }
     }
 
@@ -140,6 +154,40 @@ impl Prioritize {
 
     pub fn queue_open(&mut self, stream: &mut store::Ptr) {
         self.pending_open.push(stream);
+        self.num_pending_open += 1; // VIPER-PATCH(h2-open-at-slot)
+    }
+
+    // VIPER-PATCH(h2-open-at-slot): the streams waiting to open.
+    pub fn num_pending_open(&self) -> usize {
+        self.num_pending_open
+    }
+
+    // VIPER-PATCH(h2-open-at-slot): RFC 9113 section 5.3.1's dependency and
+    // section 5.3.2's weight of stream `id` of `urgency`, chosen when its
+    // HEADERS is written, as Chrome chooses it when it creates the stream
+    // (`Http2PriorityDependencies`); a stream no longer stored or closed is
+    // no parent.
+    fn urgency_dependency(
+        &mut self,
+        store: &mut Store,
+        id: StreamId,
+        urgency: Urgency,
+    ) -> Option<StreamDependency> {
+        let priorities = self.urgency_priorities?;
+        let parent = match priorities.parent {
+            UrgencyParent::Root => StreamId::ZERO,
+            UrgencyParent::NearestOpen => {
+                self.opened.retain(|(open, _)| {
+                    store.find_mut(open).map_or(false, |s| !s.state.is_closed())
+                });
+                let above = self.opened.iter().filter(|(_, at)| *at <= urgency);
+                let parent = above.max_by_key(|(_, at)| *at).map(|(open, _)| *open);
+                self.opened.push((id, urgency));
+                parent.unwrap_or(StreamId::ZERO)
+            }
+        };
+        let weight = priorities.weights[usize::from(urgency.value())];
+        Some(StreamDependency::new(parent, weight, priorities.exclusive))
     }
 
     /// Send a data frame
@@ -685,6 +733,7 @@ impl Prioritize {
 
     pub fn clear_pending_open(&mut self, store: &mut Store, counts: &mut Counts) {
         while let Some(stream) = self.pending_open.pop(store) {
+            self.num_pending_open -= 1; // VIPER-PATCH(h2-open-at-slot)
             let is_pending_reset = stream.is_pending_reset_expiration();
             counts.transition_after(stream, is_pending_reset);
         }
@@ -846,12 +895,28 @@ impl Prioritize {
                             }
                             Frame::PushPromise(pp)
                         }
-                        Some(frame) => frame.map(|_| {
-                            unreachable!(
-                                "Frame::map closure will only be called \
-                                 on DATA frames."
-                            )
-                        }),
+                        Some(mut frame) => {
+                            // VIPER-PATCH(h2-open-at-slot): a request's
+                            // HEADERS takes the priority chosen as it is
+                            // written.
+                            if let Frame::Headers(headers) = &mut frame {
+                                if let Some(urgency) = stream.urgency.take() {
+                                    let id = stream.id;
+                                    let store = stream.store_mut();
+                                    if let Some(dependency) =
+                                        self.urgency_dependency(store, id, urgency)
+                                    {
+                                        headers.set_priority(dependency);
+                                    }
+                                }
+                            }
+                            frame.map(|_| {
+                                unreachable!(
+                                    "Frame::map closure will only be called \
+                                     on DATA frames."
+                                )
+                            })
+                        }
                         None => {
                             if let Some(reason) = stream.state.get_scheduled_reset() {
                                 stream.set_reset(reason, Initiator::Library);
@@ -907,6 +972,7 @@ impl Prioritize {
         if counts.can_inc_num_send_streams() {
             if let Some(mut stream) = self.pending_open.pop(store) {
                 tracing::trace!("schedule_pending_open; stream={:?}", stream.id);
+                self.num_pending_open -= 1; // VIPER-PATCH(h2-open-at-slot)
 
                 counts.inc_num_send_streams(&mut stream);
                 stream.notify_send();
