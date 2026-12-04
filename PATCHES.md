@@ -90,6 +90,7 @@ entry takes `wreq-proto` from the branch `viper/wreq-proto-0.2.6`.
 | `kept-407-liveness` | a connection a 407 left open is reused for the retry only when a peek of its socket (`recv` with `MSG_PEEK`) finds it open with no byte unread and its TLS layer holds no plaintext, not by the runtime's cached readiness, which lags a close the reactor has not seen; otherwise the retry opens a new connection, as a browser checks a socket is connected and idle before it reuses it | `adr:net-proxy-kept-407-liveness` | fork: `src/conn/proxy/kept.rs`'s unit tests, `tests/viper_connect_retry.rs`; Viper: `viper-net::proxy_auth_retry a_kept_connection_the_proxy_closed_after_its_407_is_not_reused` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `proxy-guard-slot` | a connection to a proxy that outlives the connect that made it (kept after a 407, or the HTTP/2 connection its tunnels share) has a slot (`GuardSlot`, read from `ProxyFailure::guard_slot` or `Conn::guard_slot`) whose guards drop once, when its socket really closes, whichever connect or tunnel uses it then, so a connector layer counting sockets sees their real close | `adr:net-source-port-h2-proxy` | fork: `src/conn/proxy/slot.rs`'s unit test, `tests/viper_connect_retry.rs`, `tests/viper_h2_proxy.rs`; Viper: `viper-net::proxy_auth_retry an_http1_407s_kept_connection_gives_its_port_back_once_at_its_close` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `connect-auth-hook` | a request's hook (`RequestBuilder::connect_auth`) gives its tunnel's `Proxy-Authorization` each time a `CONNECT` is written for it, over HTTP/1.1 on a new or kept connection or as an HTTP/2 stream, in the place the head's order gives the field and in place of any other; it is outside the pool key and never asked for a pooled tunnel, so a client spends a Digest nonce count only on a `CONNECT` it sends (RFC 7616 section 3.4) while its tunnels stay pooled by proxy | `adr:net-proxy-digest-tunnel-replay` | fork: `tests/viper_connect_retry.rs`, `tests/viper_h2_proxy.rs`; Viper: `viper-net::proxy_auth each_new_tunnel_connection_sends_the_next_nonce_count_up_front` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
+| `h2-closed-idle` | a new HTTP/2 connection made while the pool's idle entry of its key is one its peer closed (a FIN or a GOAWAY, RFC 9113 section 6.8) joins the pool: the closed entries leave first, and only an open idle HTTP/2 connection keeps a second one out, so a connection opened ahead (`pool-preconnect`) after a peer's close serves the next request instead of closing unused | none | fork: `tests/viper_h2_closed_idle.rs`; Viper: `viper-net::preconnect_top_up a_peer_closed_h2_connection_leaves_the_pool_so_the_top_up_serves_the_page` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 
 ## typed-proxy-errors
 
@@ -624,6 +625,20 @@ as it writes a `CONNECT`: an HTTP/1.1 one on a new connection or on one a
 tunnel asks nothing. Without a hook, or with one answering `None`, nothing
 changes.
 
+## h2-closed-idle
+
+The pool keeps one HTTP/2 connection per key: `PoolInner::put`
+(`src/client/layer/client/pool.rs`) returned at once when the key had any
+idle entry, an open one or one its peer had closed. A closed entry stays in
+the idle list until a checkout pops it (`IdlePopper`) or the idle task
+clears it, once per idle timeout, so a new HTTP/2 connection made after the
+peer closed the pooled one, a preconnect's above all, was dropped instead of
+pooled, and the next request, finding only the closed entry, made a third
+connection. With the patch, `put` first drops the key's idle entries that
+are closed (`Poolable::is_open`), and the key's list once none is left; only
+an open idle HTTP/2 connection still keeps the new one out, as before.
+HTTP/1 connections are unchanged.
+
 ## Rebase procedure
 
 1. A new wreq release gets a new branch, `viper/wreq-<version>`, from the
@@ -662,3 +677,4 @@ changes.
 | WREQ-SUPERSEDED-2 | the last commit of this range | the patch `h2-lock-notice` and the follow-up of `connect-superseded` |
 | WREQ-PROXY-PORT-LIFETIME-1 | the last commit of this range | the patches `kept-407-liveness`, `proxy-guard-slot` and `connect-auth-hook` |
 | BORINGSSL-SIGALGS-1 | the last commit of this range | the patch `grease-sigalgs` |
+| NET-H2-POOL-PEER-CLOSED-1 | the last commit of this range | the patch `h2-closed-idle` |
