@@ -136,7 +136,11 @@ async fn a_preconnect_after_the_peer_closed_the_pooled_connection_serves_the_nex
     let uri: http::Uri = url.parse().unwrap();
     let opened = client.preconnect(uri, 1, None).await;
     assert!(opened.iter().all(Result::is_ok), "{opened:?}");
-    assert_eq!(answered_on(&client, &url).await, "1", "the preconnected one");
+    assert_eq!(
+        answered_on(&client, &url).await,
+        "1",
+        "the preconnected one"
+    );
     assert_eq!(accepted.load(Ordering::SeqCst), 2, "no third connection");
 }
 
