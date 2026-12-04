@@ -173,7 +173,13 @@ dropped with the dispatch ("runtime dropped the dispatch task") instead
 of failing with the connection's error. With the patch the request just
 sent is piped at once, and the client still waits for the handle before
 taking the next request. A request piped before its stream opens sends
-its body once the stream has capacity, after it opens.
+its body once the stream has capacity, after it opens. Under any
+profile, a request with a body that waits to open behind the server's
+limit then has two tasks waiting on its stream, the dispatch and the body's
+sender; http2's `h2-open-at-slot` keeps their wakes apart
+(hyperium/hyper#3041), proven here under Basic by
+`h2_under_basic_a_request_queued_behind_a_waiting_post_is_sent` and
+`h2_under_basic_a_waiting_post_sends_its_body_when_a_request_follows`.
 
 ## Rebase procedure
 

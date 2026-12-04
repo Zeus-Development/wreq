@@ -124,3 +124,75 @@ async fn h2_a_dropped_connection_fails_its_stream_and_returns_the_waiting_reques
     let returned = error.take_message().map(|request| request.uri().path().to_owned());
     assert_eq!(returned.as_deref(), Some("/waiting"));
 }
+
+/// Basic (no `urgency_priorities`): http2 queues a stream to open at the
+/// limit, so a POST piped at once has its body's sender waiting on a stream
+/// the dispatch waits on too (http2's `h2-open-at-slot` keeps their wakes
+/// apart, hyperium/hyper#3041).
+async fn connect_basic(io: DuplexStream) -> Client {
+    let (client, conn) = http2::Builder::new(TokioExecutor::new())
+        .handshake::<_, Full<Bytes>>(io)
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    client
+}
+
+/// A server of one stream at a time that answers `/held` 300 ms late and
+/// every request once its whole body has arrived.
+async fn hold_then_answer(io: DuplexStream) {
+    let mut builder = ::http2::server::Builder::new();
+    builder.max_concurrent_streams(1);
+    let mut conn = builder.handshake::<_, Bytes>(io).await.unwrap();
+    while let Some(Ok((request, mut respond))) = conn.accept().await {
+        tokio::spawn(async move {
+            let late = request.uri().path() == "/held";
+            let mut body = request.into_body();
+            while let Some(chunk) = body.data().await {
+                let chunk = chunk.unwrap();
+                let _ = body.flow_control().release_capacity(chunk.len());
+            }
+            if late {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            let ok = Response::builder().status(StatusCode::OK).body(()).unwrap();
+            respond.send_response(ok, true).unwrap();
+        });
+    }
+}
+
+fn basic(method: &str, path: &str, body: &'static [u8]) -> Request<Full<Bytes>> {
+    Request::builder()
+        .method(method)
+        .uri(format!("http://example.test{path}"))
+        .body(Full::new(Bytes::from_static(body)))
+        .unwrap()
+}
+
+/// `/held` takes the one slot, then a POST waits to open behind it and a
+/// GET follows `gap` later; all three are answered.
+async fn behind_a_waiting_post(gap: Duration) {
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(hold_then_answer(server_io));
+    let mut client = connect_basic(client_io).await;
+    let first = client.try_send_request(basic("GET", "/first", b"")).await;
+    assert_eq!(first.unwrap().status(), StatusCode::OK);
+    let held = client.try_send_request(basic("GET", "/held", b""));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let post = client.try_send_request(basic("POST", "/post", b"body"));
+    tokio::time::sleep(gap).await;
+    let after = client.try_send_request(basic("GET", "/after", b""));
+    let all = async { (held.await.is_ok(), post.await.is_ok(), after.await.is_ok()) };
+    let done = tokio::time::timeout(Duration::from_secs(3), all).await;
+    assert_eq!(done.expect("all three answered within 3 s"), (true, true, true));
+}
+
+#[tokio::test]
+async fn h2_under_basic_a_request_queued_behind_a_waiting_post_is_sent() {
+    behind_a_waiting_post(Duration::ZERO).await;
+}
+
+#[tokio::test]
+async fn h2_under_basic_a_waiting_post_sends_its_body_when_a_request_follows() {
+    behind_a_waiting_post(Duration::from_millis(20)).await;
+}
