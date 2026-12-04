@@ -302,8 +302,12 @@ async fn a_waiting_stream_wakes_its_handle_and_its_body(handle_first: bool) {
             .assert_client_handshake_with_settings(frames::settings().max_concurrent_streams(1))
             .await;
         assert_default_settings!(settings);
-        srv.recv_frame(frames::headers(1).request("GET", "https://example.com/").eos())
-            .await;
+        srv.recv_frame(
+            frames::headers(1)
+                .request("GET", "https://example.com/")
+                .eos(),
+        )
+        .await;
         idle_ms(60).await;
         srv.send_frame(frames::headers(1).response(200).eos()).await;
         srv.recv_frame(frames::headers(3).request("POST", "https://example.com/"))
@@ -320,6 +324,8 @@ async fn a_waiting_stream_wakes_its_handle_and_its_body(handle_first: bool) {
         idle_ms(10).await;
         let get = Request::get("https://example.com/").body(()).unwrap();
         let (first, _) = client.send_request(get, true).unwrap();
+        // Stream 1 opens and takes the one slot.
+        poll_fn(|cx| client.poll_ready(cx)).await.unwrap();
         let post = Request::post("https://example.com/").body(()).unwrap();
         let (posted, mut body) = client.send_request(post, false).unwrap();
         assert!(!is_ready(&mut client));

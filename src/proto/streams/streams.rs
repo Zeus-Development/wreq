@@ -1068,7 +1068,7 @@ where
         me.actions.send.ensure_next_stream_id()?;
 
         if let Some(pending) = pending {
-            let mut stream = me.store.resolve(pending.key);
+            let stream = me.store.resolve(pending.key);
             tracing::trace!("poll_pending_open; stream = {:?}", stream.is_pending_open);
             if stream.is_pending_open {
                 // VIPER-PATCH(h2-open-at-slot): the handle waits with the
