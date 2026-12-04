@@ -976,6 +976,9 @@ impl Prioritize {
 
                 counts.inc_num_send_streams(&mut stream);
                 stream.notify_send();
+                // VIPER-PATCH(h2-open-at-slot): the handle waiting for this
+                // stream to open waits with the slot's waiters.
+                counts.notify_send_slot();
                 return Some(stream);
             }
         }

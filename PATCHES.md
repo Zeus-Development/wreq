@@ -127,7 +127,17 @@ With `client::Builder::urgency_priorities` set:
   the streams written before it and not closed (`Headers::set_priority`
   keeps the frame's other flags).
 
-Without the option nothing changes. Below the limit the handle takes
+With or without the option, a handle whose last stream waits to open
+waits with the slot's waiters, which `pop_pending_open` wakes when the
+stream opens, and no longer in the stream's one `send_task`. The stream's
+own user, its body's sender, takes that slot too, so when the body is sent
+from another task (wreq-proto's `h2-pipe-sent`) one of the two wakes was
+lost and the requests behind the stream, or its body, were never sent
+(hyperium/hyper#3041). Fork tests:
+`under_basic_a_waiting_stream_wakes_its_handle_then_its_body` and
+`under_basic_a_waiting_stream_wakes_its_body_then_its_handle`.
+
+Without the option nothing else changes. Below the limit the handle takes
 every request at once, and the frames are those `h2-stream-priority`
 wrote.
 

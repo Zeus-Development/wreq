@@ -1071,7 +1071,12 @@ where
             let mut stream = me.store.resolve(pending.key);
             tracing::trace!("poll_pending_open; stream = {:?}", stream.is_pending_open);
             if stream.is_pending_open {
-                stream.wait_send(cx);
+                // VIPER-PATCH(h2-open-at-slot): the handle waits with the
+                // slot's waiters, not in the stream's one `send_task`, which
+                // the stream's own user (its body's sender) takes too: one
+                // slot for two tasks loses a wake (hyperium/hyper#3041).
+                // `pop_pending_open` wakes them.
+                me.counts.wait_send_slot(cx);
                 return Poll::Pending;
             }
         }

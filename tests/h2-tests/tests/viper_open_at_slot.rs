@@ -286,3 +286,83 @@ async fn a_request_waiting_for_a_slot_learns_the_connection_ended() {
 
     join(srv, h2).await;
 }
+
+/// Basic (no gate) at a limit of one: a POST waits to open behind stream 1
+/// while the handle waits for it in one task and the POST's body waits for
+/// capacity in another, started in `handle_first`'s order. When stream 1
+/// closes, the POST opens and wakes both: the handle waits with the slot's
+/// waiters, so neither task's waker replaces the other's in the stream's one
+/// `send_task` (hyperium/hyper#3041).
+async fn a_waiting_stream_wakes_its_handle_and_its_body(handle_first: bool) {
+    h2_support::trace_init!();
+    let (io, mut srv) = mock::new();
+
+    let srv = async move {
+        let settings = srv
+            .assert_client_handshake_with_settings(frames::settings().max_concurrent_streams(1))
+            .await;
+        assert_default_settings!(settings);
+        srv.recv_frame(frames::headers(1).request("GET", "https://example.com/").eos())
+            .await;
+        idle_ms(60).await;
+        srv.send_frame(frames::headers(1).response(200).eos()).await;
+        srv.recv_frame(frames::headers(3).request("POST", "https://example.com/"))
+            .await;
+        srv.recv_frame(frames::data(3, "body").eos()).await;
+        srv.send_frame(frames::headers(3).response(200).eos()).await;
+        idle_ms(10).await;
+    };
+
+    let h2 = async move {
+        let (mut client, conn) = client::handshake(io).await.unwrap();
+        let conn = tokio::spawn(async move { conn.await.unwrap() });
+        // The server's limit is in before stream 1 opens.
+        idle_ms(10).await;
+        let get = Request::get("https://example.com/").body(()).unwrap();
+        let (first, _) = client.send_request(get, true).unwrap();
+        let post = Request::post("https://example.com/").body(()).unwrap();
+        let (posted, mut body) = client.send_request(post, false).unwrap();
+        assert!(!is_ready(&mut client));
+
+        let handle = async move {
+            poll_fn(|cx| client.poll_ready(cx)).await.unwrap();
+            client
+        };
+        let sender = async move {
+            body.reserve_capacity(4);
+            while body.capacity() < 4 {
+                poll_fn(|cx| body.poll_capacity(cx)).await.unwrap().unwrap();
+            }
+            body.send_data("body".into(), true).unwrap();
+        };
+        let (handle, sender) = if handle_first {
+            let handle = tokio::spawn(handle);
+            idle_ms(10).await;
+            (handle, tokio::spawn(sender))
+        } else {
+            let sender = tokio::spawn(sender);
+            idle_ms(10).await;
+            (tokio::spawn(handle), sender)
+        };
+        let both = async { (handle.await.unwrap(), sender.await.unwrap()) };
+        let (client, ()) = tokio::time::timeout(Duration::from_secs(2), both)
+            .await
+            .expect("the handle and the body both woken when the POST opens");
+        assert_eq!(first.await.unwrap().status(), StatusCode::OK);
+        assert_eq!(posted.await.unwrap().status(), StatusCode::OK);
+        drop(client);
+        conn.await.unwrap();
+    };
+
+    join(srv, h2).await;
+}
+
+#[tokio::test]
+async fn under_basic_a_waiting_stream_wakes_its_handle_then_its_body() {
+    a_waiting_stream_wakes_its_handle_and_its_body(true).await;
+}
+
+#[tokio::test]
+async fn under_basic_a_waiting_stream_wakes_its_body_then_its_handle() {
+    a_waiting_stream_wakes_its_handle_and_its_body(false).await;
+}
