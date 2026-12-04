@@ -120,10 +120,11 @@ async fn answered_on(client: &Client, url: &str) -> String {
 }
 
 /// The server closes the pooled connection; once the client dropped it, a
-/// preconnect's connection joins the pool and serves the next request. On
-/// the current-thread runtime the connection's dispatch task, woken as its
-/// I/O drops the guard, runs before the preconnect's connection is
-/// pooled, so the closed entry reads closed then.
+/// preconnect's connection joins the pool and serves the next request. The
+/// guard drops with the closed connection's I/O, which wakes its dispatch
+/// task; on the current-thread runtime that task has run, and the entry
+/// reads closed, by the time the preconnect, which awaits its own connect
+/// first, pools its connection.
 #[tokio::test]
 async fn a_preconnect_after_the_peer_closed_the_pooled_connection_serves_the_next_request() {
     let (url, accepted, close) = server().await;
