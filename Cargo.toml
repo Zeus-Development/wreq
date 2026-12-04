@@ -30,4 +30,4 @@ incremental = false
 # this workspace builds in place of the published http2 0.5.20. A Viper
 # build takes http2 from its own [patch.crates-io] entry, at the same rev.
 [patch.crates-io]
-http2 = { git = "https://github.com/Zeus-Development/wreq", rev = "8f902f41730ebbbd8005aea9d992925556526962" }
+http2 = { git = "https://github.com/Zeus-Development/wreq", rev = "ff2d27428ecc2e8ea74127513401c152f584ec89" }
