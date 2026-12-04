@@ -334,7 +334,11 @@ impl<T: Poolable, K: Key> PoolInner<T, K> {
     }
 
     fn put(&mut self, key: &K, value: T, __pool_ref: &Arc<Mutex<PoolInner<T, K>>>) {
-        if value.can_share() && self.idle.peek(key).is_some() {
+        // VIPER-PATCH(h2-closed-idle): only an open idle HTTP/2 connection
+        // of the key keeps a new one out; one its peer closed (FIN or
+        // GOAWAY, RFC 9113 section 6.8) leaves the pool first, so the new
+        // connection is pooled rather than dropped unused.
+        if value.can_share() && self.open_idle_after_closed_left(key) {
             trace!("put; existing idle HTTP/2 connection for {:?}", key);
             return;
         }
@@ -399,6 +403,23 @@ impl<T: Poolable, K: Key> PoolInner<T, K> {
         } else {
             trace!("put; found waiter for {:?}", key)
         }
+    }
+
+    // VIPER-PATCH(h2-closed-idle): drops the idle entries of `key` that
+    // are closed, and its list once none is left.
+    /// Whether an open idle entry of `key` is left once its closed ones
+    /// are dropped.
+    fn open_idle_after_closed_left(&mut self, key: &K) -> bool {
+        let Some(list) = self.idle.peek_mut(key) else {
+            return false;
+        };
+        list.retain(|entry| entry.value.is_open());
+        let open = !list.is_empty();
+        if !open {
+            trace!("put; dropped closed idle connections for {:?}", key);
+            self.idle.pop(key);
+        }
+        open
     }
 
     /// A `Connecting` task is complete. Not necessarily successfully,
