@@ -383,6 +383,7 @@ where
             }
         }
 
+        pooled.carry(); // VIPER-PATCH(idle-prefer-used)
         let mut res = match pooled.try_send_request(req).await {
             Ok(res) => res,
             Err(mut err) => {

@@ -218,7 +218,7 @@ impl<T: Poolable, K: Key> Pool<T, K> {
             match value.reserve() {
                 Reservation::Shared(to_insert, to_return) => {
                     let mut inner = enabled.lock();
-                    inner.put(&connecting.key, to_insert, enabled);
+                    inner.put(&connecting.key, (to_insert, false), enabled); // VIPER-PATCH(idle-prefer-used)
                     // Do this here instead of Drop for Connecting because we
                     // already have a lock, no need to lock the mutex twice.
                     inner.connected(&connecting.key);
@@ -249,12 +249,14 @@ impl<T: Poolable, K: Key> Pool<T, K> {
         Pooled {
             key: connecting.key.clone(),
             is_reused: false,
+            carried: false, // VIPER-PATCH(idle-prefer-used)
             pool: pool_ref,
             value: Some(value),
         }
     }
 
-    fn reuse(&self, key: &K, value: T) -> Pooled<T, K> {
+    // VIPER-PATCH(idle-prefer-used): with whether it has carried a request.
+    fn reuse(&self, key: &K, value: T, carried: bool) -> Pooled<T, K> {
         debug!("reuse idle connection for {:?}", key);
         // TODO: unhack this
         // In Pool::pooled(), which is used for inserting brand new connections,
@@ -273,6 +275,7 @@ impl<T: Poolable, K: Key> Pool<T, K> {
 
         Pooled {
             is_reused: true,
+            carried, // VIPER-PATCH(idle-prefer-used)
             key: key.clone(),
             pool: pool_ref,
             value: Some(value),
@@ -288,43 +291,39 @@ struct IdlePopper<'a, T, K> {
 }
 
 impl<'a, T: Poolable + 'a, K: Debug> IdlePopper<'a, T, K> {
+    // VIPER-PATCH(idle-prefer-used): the closed and expired entries leave
+    // first; then the most recently idled connection that has carried a
+    // request is taken before one that has carried none (a connection
+    // opened ahead, `pool-preconnect`), so a request reuses a warm
+    // connection and leaves the one opened ahead idle.
     fn pop(self, expiration: &Expiration, now: Instant) -> Option<Idle<T>> {
-        while let Some(entry) = self.list.pop() {
-            // If the connection has been closed, or is older than our idle
-            // timeout, simply drop it and keep looking...
-            if !entry.value.is_open() {
-                trace!("removing closed connection for {:?}", self.key);
-                continue;
+        self.list.retain(|entry| {
+            let usable = entry.value.is_open() && !expiration.expires(entry.idle_at, now);
+            if !usable {
+                trace!("removing closed or expired connection for {:?}", self.key);
             }
-            // TODO: Actually, since the `idle` list is pushed to the end always,
-            // that would imply that if *this* entry is expired, then anything
-            // "earlier" in the list would *have* to be expired also... Right?
-            //
-            // In that case, we could just break out of the loop and drop the
-            // whole list...
-            if expiration.expires(entry.idle_at, now) {
-                trace!("removing expired connection for {:?}", self.key);
-                continue;
+            usable
+        });
+        let carried = self.list.iter().rposition(|entry| entry.carried);
+        let at = carried.or_else(|| self.list.len().checked_sub(1))?;
+        let entry = self.list.remove(at);
+        let value = match entry.value.reserve() {
+            Reservation::Shared(to_reinsert, to_checkout) => {
+                self.list.push(Idle {
+                    idle_at: now,
+                    value: to_reinsert,
+                    carried: entry.carried,
+                });
+                to_checkout
             }
+            Reservation::Unique(unique) => unique,
+        };
 
-            let value = match entry.value.reserve() {
-                Reservation::Shared(to_reinsert, to_checkout) => {
-                    self.list.push(Idle {
-                        idle_at: now,
-                        value: to_reinsert,
-                    });
-                    to_checkout
-                }
-                Reservation::Unique(unique) => unique,
-            };
-
-            return Some(Idle {
-                idle_at: entry.idle_at,
-                value,
-            });
-        }
-
-        None
+        Some(Idle {
+            idle_at: entry.idle_at,
+            value,
+            carried: entry.carried,
+        })
     }
 }
 
@@ -333,7 +332,13 @@ impl<T: Poolable, K: Key> PoolInner<T, K> {
         self.timer.now()
     }
 
-    fn put(&mut self, key: &K, value: T, __pool_ref: &Arc<Mutex<PoolInner<T, K>>>) {
+    // VIPER-PATCH(idle-prefer-used): with whether it has carried a request.
+    fn put(
+        &mut self,
+        key: &K,
+        (value, carried): (T, bool),
+        __pool_ref: &Arc<Mutex<PoolInner<T, K>>>,
+    ) {
         // VIPER-PATCH(h2-closed-idle): only an open idle HTTP/2 connection
         // of the key keeps a new one out; one its peer closed (FIN or
         // GOAWAY, RFC 9113 section 6.8) leaves the pool first, so the new
@@ -396,6 +401,7 @@ impl<T: Poolable, K: Key> PoolInner<T, K> {
                 idle_list.push(Idle {
                     value,
                     idle_at: now,
+                    carried, // VIPER-PATCH(idle-prefer-used)
                 });
             }
 
@@ -546,6 +552,8 @@ impl<T, K: Key> Clone for Pool<T, K> {
 pub struct Pooled<T: Poolable, K: Key> {
     value: Option<T>,
     is_reused: bool,
+    // VIPER-PATCH(idle-prefer-used): whether a request was sent on it.
+    carried: bool,
     key: K,
     pool: WeakOpt<Mutex<PoolInner<T, K>>>,
 }
@@ -553,6 +561,13 @@ pub struct Pooled<T: Poolable, K: Key> {
 impl<T: Poolable, K: Key> Pooled<T, K> {
     pub fn is_reused(&self) -> bool {
         self.is_reused
+    }
+
+    // VIPER-PATCH(idle-prefer-used): marks a request sent on it, so back in
+    // the pool it is taken before a connection that has carried none.
+    /// Marks that a request was sent on this connection.
+    pub fn carry(&mut self) {
+        self.carried = true;
     }
 
     pub fn is_pool_enabled(&self) -> bool {
@@ -592,7 +607,7 @@ impl<T: Poolable, K: Key> Drop for Pooled<T, K> {
 
             if let Some(pool) = self.pool.upgrade() {
                 let mut inner = pool.lock();
-                inner.put(&self.key, value, &pool);
+                inner.put(&self.key, (value, self.carried), &pool); // VIPER-PATCH(idle-prefer-used)
             } else if !value.can_share() {
                 trace!("pool dropped, dropping pooled ({:?})", self.key);
             }
@@ -611,6 +626,8 @@ impl<T: Poolable, K: Key> Debug for Pooled<T, K> {
 struct Idle<T> {
     idle_at: Instant,
     value: T,
+    // VIPER-PATCH(idle-prefer-used): whether it has carried a request.
+    carried: bool,
 }
 
 pub struct Checkout<T, K: Key> {
@@ -654,7 +671,8 @@ impl<T: Poolable, K: Key> Checkout<T, K> {
             match Pin::new(&mut rx).poll(cx) {
                 Poll::Ready(Ok(value)) => {
                     if value.is_open() {
-                        Poll::Ready(Some(Ok(self.pool.reuse(&self.key, value))))
+                        // VIPER-PATCH(idle-prefer-used): its request marks it.
+                        Poll::Ready(Some(Ok(self.pool.reuse(&self.key, value, false))))
                     } else {
                         Poll::Ready(Some(Err(Error::CheckedOutClosedValue)))
                     }
@@ -719,7 +737,7 @@ impl<T: Poolable, K: Key> Checkout<T, K> {
             entry
         };
 
-        entry.map(|e| self.pool.reuse(&self.key, e.value))
+        entry.map(|e| self.pool.reuse(&self.key, e.value, e.carried)) // VIPER-PATCH(idle-prefer-used)
     }
 }
 
@@ -1176,6 +1194,7 @@ mod tests {
         let entry = |closed, idle_at| super::Idle {
             idle_at,
             value: CanClose { val: 7, closed },
+            carried: false, // VIPER-PATCH(idle-prefer-used)
         };
         let idle = inner.idle.get_or_insert_mut(key.clone(), Vec::new);
         idle.extend([entry(true, now), entry(false, stale)]);
