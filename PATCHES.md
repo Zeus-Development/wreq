@@ -93,6 +93,7 @@ entry takes `wreq-proto` from the branch `viper/wreq-proto-0.2.6`.
 | `h2-closed-idle` | a new HTTP/2 connection made while the pool's idle entry of its key is one its peer closed (a FIN or a GOAWAY, RFC 9113 section 6.8) joins the pool: the closed entries leave first, and only an open idle HTTP/2 connection keeps a second one out, so a connection opened ahead (`pool-preconnect`) after a peer's close serves the next request instead of closing unused | none | fork: `tests/viper_h2_closed_idle.rs`; Viper: `viper-net::preconnect_top_up a_peer_closed_h2_connection_leaves_the_pool_so_the_top_up_serves_the_page` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `idle-prefer-used` | an HTTP/1.1 request checks out the idle connection of its key that has carried a request, the most recently idled of those, before one that has carried none (a connection opened ahead, `pool-preconnect`), so a navigation's later requests reuse its warm connection and leave the one opened ahead idle, as Chrome 158's socket pool reuses a used socket first (Viper's NET-FIRST-NAV-SECOND-CONNECTION-1 measure); with none used idle, the one opened ahead serves | none | fork: `tests/viper_idle_prefer_used.rs`; Viper: `viper-net::preconnect_top_up a_first_navigation_s_next_request_takes_the_page_s_connection_and_leaves_the_top_up_idle` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `h2-connect-order` | an HTTP/2 `CONNECT` stream's fields are sorted by the request's order (`connect-head-fields`) as wreq-proto writes the stream, after it strips the fields HTTP/2 forbids (RFC 9113 section 8.2.2), as an origin request's are, so an order naming a stripped field (`Proxy-Connection`) holds for the rest, `Proxy-Authorization` after `User-Agent` as a browser writes it (Viper's NET-H2-CONNECT-ORDER-1 measure) | none | fork: `tests/viper_h2_proxy.rs`; Viper: `viper-net::proxy_h2_order an_http2_connect_writes_proxy_authorization_where_the_plan_places_it` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
+| `tls-session-facts` | a response's `TlsInfo` (`ClientBuilder::tls_info`) also names what its connection's handshake settled, `TlsInfo::session` (`SessionFacts`): the protocol version, the cipher suite, the key exchange's group and the server's signature scheme as their wire codes (RFC 8446 sections 4.2.1 and 4.2.3, IANA's TLS registries) and whether Encrypted Client Hello was accepted, so a client can report a response's security details | `cdp:security-state` | fork: `tests/viper_tls_session_facts.rs`; Viper: `viper-net::tls_facts a_verified_response_carries_its_chain_and_its_head_the_same_facts` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 
 ## typed-proxy-errors
 
@@ -669,6 +670,18 @@ last field into the removed one's place, so with a browser's order (`Host`,
 `on_preserve_header` extension, which its client applies after the strip,
 as for a request to an origin. An HTTP/1.1 `CONNECT` is unchanged.
 
+## tls-session-facts
+
+wreq's `TlsInfo` held the peer's certificate and chain alone, so a caller
+could not tell which version, suite, group or signature scheme a response's
+connection used. With the patch, `extract_tls_info` (`src/conn/tls_info.rs`)
+also reads them from the session once the handshake completed, each as its
+wire code, with the Encrypted Client Hello outcome, into the public
+`SessionFacts` (`src/tls.rs`, `wreq::tls::SessionFacts`), read through
+`TlsInfo::session`. A value the session has none of (the group of RSA key
+transport, the signature of a resumed session) is `None`. Nothing changes
+unless the client asks for `TlsInfo`.
+
 ## Rebase procedure
 
 1. A new wreq release gets a new branch, `viper/wreq-<version>`, from the
@@ -710,3 +723,4 @@ as for a request to an origin. An HTTP/1.1 `CONNECT` is unchanged.
 | NET-H2-POOL-PEER-CLOSED-1 | the last commit of this range | the patch `h2-closed-idle` |
 | NET-FIRST-NAV-SECOND-CONNECTION-1 | the last commit of this range | the patch `idle-prefer-used` |
 | NET-H2-CONNECT-ORDER-1 | the last commit of this range | the patch `h2-connect-order` |
+| CDP-SECURITY-DETAILS-1 | the last commit of this range | the patch `tls-session-facts` |

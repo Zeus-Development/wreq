@@ -24,6 +24,29 @@ use compress::CertificateCompressor;
 pub struct TlsInfo {
     pub(crate) peer_certificate: Option<Bytes>,
     pub(crate) peer_certificate_chain: Option<Vec<Bytes>>,
+    // VIPER-PATCH(tls-session-facts): what the handshake settled.
+    pub(crate) session: SessionFacts,
+}
+
+// VIPER-PATCH(tls-session-facts): the values a TLS handshake settled, each as
+// its wire code, read from the session once the handshake completed.
+/// What a connection's TLS handshake settled, each value as its wire code;
+/// `None` where the session has none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SessionFacts {
+    /// The protocol version (RFC 8446 section 4.2.1: `0x0304` for TLS 1.3).
+    pub version: Option<u16>,
+    /// The cipher suite (IANA's TLS Cipher Suites registry).
+    pub cipher_suite: Option<u16>,
+    /// The key exchange's group (IANA's TLS Supported Groups registry);
+    /// none for RSA key transport or a resumed session without one.
+    pub group: Option<u16>,
+    /// The scheme the server signed the handshake with (RFC 8446 section
+    /// 4.2.3); none when it signed nothing, as on a resumed session.
+    pub signature_scheme: Option<u16>,
+    /// Whether the server accepted Encrypted Client Hello.
+    pub ech_accepted: bool,
 }
 
 impl TlsInfo {
@@ -39,6 +62,12 @@ impl TlsInfo {
         self.peer_certificate_chain
             .as_ref()
             .map(|v| v.iter().map(|b| b.as_ref()))
+    }
+
+    // VIPER-PATCH(tls-session-facts)
+    /// What the connection's handshake settled.
+    pub fn session(&self) -> SessionFacts {
+        self.session
     }
 }
 

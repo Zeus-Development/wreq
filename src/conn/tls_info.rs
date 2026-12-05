@@ -1,7 +1,10 @@
+use btls::ssl::{SslCipherRef, SslRef, SslVersion};
 use bytes::Bytes;
+use foreign_types::ForeignTypeRef;
 use tokio_btls::SslStream;
 
-use crate::tls::{TlsInfo, conn::MaybeHttpsStream};
+// VIPER-PATCH(tls-session-facts)
+use crate::tls::{SessionFacts, TlsInfo, conn::MaybeHttpsStream};
 
 /// A trait for extracting TLS information from a connection.
 pub trait TlsInfoFactory {
@@ -25,6 +28,33 @@ fn extract_tls_info<S>(ssl_stream: &SslStream<S>) -> TlsInfo {
                 .map(Bytes::from)
                 .collect()
         }),
+        // VIPER-PATCH(tls-session-facts)
+        session: session_facts(ssl),
+    }
+}
+
+// VIPER-PATCH(tls-session-facts): RFC 8446 section 4.2.1's version codes,
+// the session's suite and group (`SSL_get_curve_id`), the peer's signature
+// scheme (`SSL_get_peer_signature_algorithm`) and the ECH outcome.
+fn session_facts(ssl: &SslRef) -> SessionFacts {
+    let versions = [
+        (SslVersion::TLS1_3, 0x0304),
+        (SslVersion::TLS1_2, 0x0303),
+        (SslVersion::TLS1_1, 0x0302),
+        (SslVersion::TLS1, 0x0301),
+    ];
+    let version = ssl.version2();
+    // SAFETY: `ssl` is a live connection; the call only reads its session.
+    let scheme = unsafe { btls_sys::SSL_get_peer_signature_algorithm(ssl.as_ptr()) };
+    SessionFacts {
+        version: versions
+            .into_iter()
+            .find(|(known, _)| Some(*known) == version)
+            .map(|(_, code)| code),
+        cipher_suite: ssl.current_cipher().map(SslCipherRef::protocol_id),
+        group: ssl.curve(),
+        signature_scheme: (scheme != 0).then_some(scheme),
+        ech_accepted: ssl.ech_accepted(),
     }
 }
 
