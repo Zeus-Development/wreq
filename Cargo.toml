@@ -367,5 +367,5 @@ btls-sys = { git = "https://github.com/Zeus-Development/wreq", rev = "124d063d5a
 # viper/wreq-proto-0.2.6 (its patch h2-connect-refused-stream), with the
 # http2 that branch builds with (viper/http2-0.5.20), as a Viper build takes
 # both from its own entries at the same revs.
-wreq-proto = { git = "https://github.com/Zeus-Development/wreq", rev = "0fdfadfc969364c8a71c8590d1dc20d6062c75d1" }
+wreq-proto = { git = "https://github.com/Zeus-Development/wreq", rev = "0359a4f7acf5f1bf04b9e31e0d6d69eb9d9bb167" }
 http2 = { git = "https://github.com/Zeus-Development/wreq", rev = "ff2d27428ecc2e8ea74127513401c152f584ec89" }
