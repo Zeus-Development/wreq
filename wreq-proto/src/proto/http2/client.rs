@@ -543,6 +543,11 @@ where
     pub(crate) fn current_max_recv_streams(&self) -> usize {
         self.h2_tx.current_max_recv_streams()
     }
+
+    // VIPER-PATCH(h2-retire): http2's handle that retires this connection.
+    pub(crate) fn retire_handle(&self) -> http2::client::Retire {
+        self.h2_tx.retire_handle()
+    }
 }
 
 pin_project! {

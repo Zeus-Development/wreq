@@ -78,6 +78,7 @@ other package, keeps its own version and is not built from this fork.
 | `h2-priority-order` | the HTTP/2 client sends the requests it holds most urgent first (RFC 9218 section 4.1's urgency; the order sent within one), so their streams open, and their HEADERS frames go out, in that order with ascending ids (RFC 9113 section 5.1.1); and `Http2Options::urgency_priorities` passes http2's per-request HEADERS priority (`h2-stream-priority`) on | `adr:net-h2-priority-order` | fork: `tests/viper_h2_priority_order.rs`; Viper: `viper-net::h2_priority held_requests_are_written_most_urgent_first` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner's approval |
 | `h2-connect-refused-stream` | the HTTP/2 client hands the stream of a `CONNECT` the server answered with a status other than 200 to the caller in the response's extensions (`ext::RefusedConnect`), so a client can end its half with an empty `DATA` frame carrying `END_STREAM` when its request goes on, or reset it with `CANCEL` when nothing is left for the refused tunnel (RFC 9113 sections 5.1, 7 and 8.5); neither, the stream stays as before | none | fork: `tests/viper_h2_connect_refused_stream.rs`; Viper: `viper-net::proxy_h2 a_preconnects_407_stream_is_cancelled_and_a_requests_is_ended` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner's approval |
 | `h2-pipe-sent` | the HTTP/2 client pipes each request it sends at once (its body, its response or its error), even when http2's handle is not ready for another, so a request at the server's concurrent stream limit never waits for a free slot to send its body or to learn its connection ended (needed by http2's `h2-open-at-slot`) | `adr:net-h2-limit-order` (closed with it) | fork: `tests/viper_h2_pipe_sent.rs`; Viper: `viper-net::h2_priority a_connection_closing_at_the_limit_has_its_requests_sent_again` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner's approval |
+| `h2-retire` | an HTTP/2 client connection's `SendRequest::retire` retires it through http2's `retire-quiet` (branch `viper/http2-0.5.20`): requests already sent go on to their end, and once none is left and every handle is dropped the connection closes without a GOAWAY frame; a connection not retired keeps its GOAWAY (RFC 9113 section 6.8) | none | fork: `tests/viper_h2_retire.rs`; Viper: `viper-net::retire a_retired_idle_h2_connection_closes_without_a_goaway` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner's approval |
 
 ## header-count-growth
 
@@ -204,6 +205,18 @@ clone of the handle is kept, and reset by http2 with `CANCEL` once nothing
 refers to it, so a caller that does neither sees no change. A 200 is
 unchanged.
 
+## h2-retire
+
+A client that retires its pooled connections at once, as a browser does when
+its certificate verifier changes, closes them with no GOAWAY. http2's
+`retire-quiet` gives the handle that does it (`http2::client::Retire`, taken
+from its `SendRequest`), which wreq-proto's own HTTP/2 `SendRequest` hid:
+its client task holds http2's handle. With the patch, the handshake takes
+the connection's `Retire` before the client task starts, and each
+`SendRequest` (clones too) carries it, holding no reference to the
+connection; `SendRequest::retire` passes it on. The workspace builds http2
+from that branch's `retire-quiet` commit.
+
 ## Rebase procedure
 
 1. A new wreq-proto release gets a new branch, `viper/wreq-proto-<version>`,
@@ -232,3 +245,4 @@ unchanged.
 | WREQ-FORK-4 | the last commit of this range | the patch `h2-priority-order` |
 | HTTP2-LAZY-STREAM-IDS-1 | the last commit of this range | the patch `h2-pipe-sent`, and the workspace's http2 at the http2 branch's `h2-open-at-slot` |
 | NET-H2-PROXY-407-STREAM-KEPT-1 | the last commit of this range | the patch `h2-connect-refused-stream` (with `end`) |
+| NET-CERT-VERIFIER-FLUSH-1 | the last commit of this range | the patch `h2-retire`, and the workspace's http2 at the http2 branch's `retire-quiet` |

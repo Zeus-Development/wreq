@@ -27,6 +27,9 @@ use crate::{
 /// The sender side of an established connection.
 pub struct SendRequest<B> {
     dispatch: dispatch::UnboundedSender<Request<B>, Response<Incoming>>,
+    // VIPER-PATCH(h2-retire): retires the connection (http2's
+    // `retire-quiet`) without keeping it open.
+    retire: http2::client::Retire,
 }
 
 impl<B> Clone for SendRequest<B> {
@@ -34,6 +37,7 @@ impl<B> Clone for SendRequest<B> {
     fn clone(&self) -> SendRequest<B> {
         SendRequest {
             dispatch: self.dispatch.clone(),
+            retire: self.retire.clone(), // VIPER-PATCH(h2-retire)
         }
     }
 }
@@ -105,6 +109,18 @@ impl<B> SendRequest<B> {
     #[inline]
     pub fn is_closed(&self) -> bool {
         self.dispatch.is_closed()
+    }
+
+    // VIPER-PATCH(h2-retire): a client that retires its pooled connections
+    // closes them without a GOAWAY, as a browser does.
+    /// Retires the connection: requests already sent go on to their end,
+    /// and once none is left and every `SendRequest` is dropped, the
+    /// connection closes its transport without a GOAWAY frame. A connection
+    /// not retired closes with a GOAWAY. Nothing happens once the
+    /// connection is gone.
+    #[inline]
+    pub fn retire(&self) {
+        self.retire.retire();
     }
 }
 
@@ -311,9 +327,11 @@ where
         let h2 =
             proto::http2::client::handshake(io, rx, builder, ping_config, self.exec, self.timer)
                 .await?;
+        let retire = h2.retire_handle(); // VIPER-PATCH(h2-retire)
         Ok((
             SendRequest {
                 dispatch: tx.unbound(),
+                retire,
             },
             Connection {
                 inner: (PhantomData, h2),
