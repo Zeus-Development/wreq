@@ -159,7 +159,9 @@ async fn an_idle_http1_connection_closes_at_the_retire() {
     let client = Client::builder().no_proxy().build().unwrap();
     assert_eq!(answered_on(&client, &url).await, "0");
     assert_eq!(client.retire_pooled(), 1);
-    let ended = tokio::time::timeout(WAIT, ends.recv()).await.expect("closed");
+    let ended = tokio::time::timeout(WAIT, ends.recv())
+        .await
+        .expect("closed");
     assert_eq!(ended, Some(0));
     assert_eq!(answered_on(&client, &url).await, "1");
     assert_eq!(accepted.load(Ordering::SeqCst), 2);
@@ -172,9 +174,15 @@ async fn a_request_in_flight_at_the_retire_completes_on_a_connection_not_reused(
     let (url, accepted, mut ends) = h1_server(Duration::from_millis(300)).await;
     let client = Client::builder().no_proxy().build().unwrap();
     let response = client.get(&url).send().await.unwrap();
-    assert_eq!(client.retire_pooled(), 0, "nothing idle: the request holds it");
+    assert_eq!(
+        client.retire_pooled(),
+        0,
+        "nothing idle: the request holds it"
+    );
     assert_eq!(response.text().await.unwrap(), "0");
-    let ended = tokio::time::timeout(WAIT, ends.recv()).await.expect("closed");
+    let ended = tokio::time::timeout(WAIT, ends.recv())
+        .await
+        .expect("closed");
     assert_eq!(ended, Some(0));
     assert_eq!(answered_on(&client, &url).await, "1");
     assert_eq!(accepted.load(Ordering::SeqCst), 2);
@@ -188,12 +196,18 @@ async fn a_retired_http2_connection_closes_without_a_goaway() {
     let client = Client::builder().http2_only().no_proxy().build().unwrap();
     assert_eq!(answered_on(&client, &url).await, "0");
     assert_eq!(client.retire_pooled(), 1);
-    let retired = tokio::time::timeout(WAIT, ends.recv()).await.expect("closed").unwrap();
+    let retired = tokio::time::timeout(WAIT, ends.recv())
+        .await
+        .expect("closed")
+        .unwrap();
     assert!(!retired.is_empty(), "the client's frames");
     assert!(!retired.contains(&GOAWAY), "no GOAWAY: {retired:?}");
     assert_eq!(answered_on(&client, &url).await, "1");
     drop(client);
-    let dropped = tokio::time::timeout(WAIT, ends.recv()).await.expect("closed").unwrap();
+    let dropped = tokio::time::timeout(WAIT, ends.recv())
+        .await
+        .expect("closed")
+        .unwrap();
     assert_eq!(dropped.last(), Some(&GOAWAY), "{dropped:?}");
 }
 
@@ -254,10 +268,16 @@ async fn a_connect_in_progress_at_the_retire_is_made_again() {
         let (client, url) = (client.clone(), url.clone());
         async move { answered_on(&client, &url).await }
     });
-    tokio::time::timeout(WAIT, gated.0.notified()).await.expect("connect started");
+    tokio::time::timeout(WAIT, gated.0.notified())
+        .await
+        .expect("connect started");
     assert_eq!(client.retire_pooled(), 0);
     let answered = tokio::time::timeout(WAIT, request).await.expect("answered");
     assert_eq!(answered.unwrap(), "0");
-    assert_eq!(gated.2.load(Ordering::SeqCst), 2, "the connect was made again");
+    assert_eq!(
+        gated.2.load(Ordering::SeqCst),
+        2,
+        "the connect was made again"
+    );
     assert_eq!(accepted.load(Ordering::SeqCst), 1);
 }

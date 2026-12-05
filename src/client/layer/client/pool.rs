@@ -137,7 +137,7 @@ impl<T, K: Key> Pool<T, K> {
                 exec,
                 timer,
                 timeout: config.idle_timeout,
-                generation: 0,                 // VIPER-PATCH(pool-retire)
+                generation: 0,                    // VIPER-PATCH(pool-retire)
                 retired: Arc::new(Notify::new()), // VIPER-PATCH(pool-retire)
             })))
         } else {
@@ -153,13 +153,17 @@ impl<T, K: Key> Pool<T, K> {
 
     // VIPER-PATCH(pool-retire): the pool's generation, 0 without a pool.
     fn generation(&self) -> u64 {
-        self.inner.as_ref().map_or(0, |inner| inner.lock().generation)
+        self.inner
+            .as_ref()
+            .map_or(0, |inner| inner.lock().generation)
     }
 
     // VIPER-PATCH(pool-retire): what a connect in progress waits on to be
     // made again after a retire; `None` without a pool.
     pub(crate) fn retire_signal(&self) -> Option<Arc<Notify>> {
-        self.inner.as_ref().map(|inner| inner.lock().retired.clone())
+        self.inner
+            .as_ref()
+            .map(|inner| inner.lock().retired.clone())
     }
 }
 

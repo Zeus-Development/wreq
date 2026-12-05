@@ -695,8 +695,7 @@ impl ClientBuilder {
                     );
                     // VIPER-PATCH(local-port-bind): every socket asks it.
                     http.set_source_port(config.tcp_source_port);
-                })
-                ;
+                });
             h2_proxies = connector.h2_proxies(); // VIPER-PATCH(pool-retire)
             let connector = connector.build(config.tls_options, config.connector_layers)?;
 
