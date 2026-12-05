@@ -57,6 +57,9 @@ pub(crate) struct ConnectionDescriptor {
     // VIPER-PATCH(h2-request-407-end): whether no request is bound to
     // the connection (`Client::preconnect`), not part of the key.
     preconnect: bool,
+    // VIPER-PATCH(h2-ip-pool): a request's attempt whose `Coalesced` found no
+    // open connection of the other key: it connects, not part of the key.
+    uncoalesced: bool,
     // VIPER-PATCH(proxy-session-resume): the request's own group (its
     // partition), before the connection's destination is added.
     partition: Group,
@@ -132,6 +135,7 @@ impl ConnectionDescriptor {
             proxy_connection: None, // VIPER-PATCH(connect-407-retry)
             connect_auth: None,     // VIPER-PATCH(connect-auth-hook)
             preconnect: false,      // VIPER-PATCH(h2-request-407-end)
+            uncoalesced: false,     // VIPER-PATCH(h2-ip-pool)
             partition,              // VIPER-PATCH(proxy-session-resume)
             connection_id,
         }
@@ -156,6 +160,18 @@ impl ConnectionDescriptor {
     pub(crate) fn with_preconnect(mut self) -> Self {
         self.preconnect = true;
         self
+    }
+
+    // VIPER-PATCH(h2-ip-pool): an attempt that connects, never coalesced.
+    pub(crate) fn with_uncoalesced(mut self) -> Self {
+        self.uncoalesced = true;
+        self
+    }
+
+    // VIPER-PATCH(h2-ip-pool): whether it is one.
+    #[inline]
+    pub(crate) fn uncoalesced(&self) -> bool {
+        self.uncoalesced
     }
 
     // VIPER-PATCH(proxy-session-resume): the key of the TLS sessions of
