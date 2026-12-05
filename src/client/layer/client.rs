@@ -837,16 +837,17 @@ where
     let Some(retired) = retired else {
         return Oneshot::new(connector, descriptor).await;
     };
-    let notified = retired.notified();
-    let first = Oneshot::new(connector.clone(), descriptor.clone());
-    let (notified, first) = (std::pin::pin!(notified), std::pin::pin!(first));
-    match futures_util::future::select(notified, first).await {
-        Either::Right((connected, _)) => connected,
-        Either::Left(((), _interrupted)) => {
-            trace!("pool retired during a connect, connecting again");
-            Oneshot::new(connector, descriptor).await
+    {
+        // The first attempt and its outcome stay in this block, so neither
+        // is held across the second connect.
+        let notified = std::pin::pin!(retired.notified());
+        let first = std::pin::pin!(Oneshot::new(connector.clone(), descriptor.clone()));
+        if let Either::Right((connected, _)) = future::select(notified, first).await {
+            return connected;
         }
     }
+    trace!("pool retired during a connect, connecting again");
+    Oneshot::new(connector, descriptor).await
 }
 
 impl<C, B> tower::Service<Request<B>> for HttpClient<C, B>
