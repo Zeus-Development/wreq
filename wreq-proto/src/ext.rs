@@ -4,7 +4,7 @@ mod h1_reason_phrase;
 mod informational;
 mod preserve_header;
 // VIPER-PATCH(h2-connect-refused-stream): a refused `CONNECT`'s stream.
-mod refused_connect;
+pub(crate) mod refused_connect;
 
 pub use self::{
     h1_reason_phrase::ReasonPhrase,

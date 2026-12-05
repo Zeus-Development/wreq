@@ -28,7 +28,7 @@ use http2::{
 use http_body::Body;
 use pin_project_lite::pin_project;
 // VIPER-PATCH(h2-connect-refused-stream): a refused `CONNECT`'s stream.
-use crate::ext::RefusedConnect;
+use crate::ext::{refused_connect::Close, RefusedConnect};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::{
@@ -669,15 +669,21 @@ where
 /// server answered with a status other than 200, as a [`RefusedConnect`];
 /// `send_stream` as it was otherwise. Upstream dropped it, which leaves the
 /// stream's half open; its caller may now reset it, as a client with no
-/// request left for a refused tunnel does.
+/// request left for a refused tunnel does, or end its half, as a client
+/// whose request goes on (on a new stream) does.
 fn refused<D: bytes::Buf + Send + 'static>(
     send_stream: Option<SendStream<SendBuf<D>>>,
     status: StatusCode,
 ) -> (Option<SendStream<SendBuf<D>>>, Option<RefusedConnect>) {
     match send_stream {
         Some(mut send_stream) if status != StatusCode::OK => {
-            let cancel = move || send_stream.send_reset(http2::Reason::CANCEL);
-            (None, Some(RefusedConnect::new(cancel)))
+            let close = move |how| match how {
+                Close::Cancel => send_stream.send_reset(http2::Reason::CANCEL),
+                // A reset stream (by the server, or the connection gone)
+                // takes no frame; nothing is left to close then.
+                Close::End => drop(send_stream.send_data(SendBuf::None, true)),
+            };
+            (None, Some(RefusedConnect::new(close)))
         }
         send_stream => (send_stream, None),
     }
