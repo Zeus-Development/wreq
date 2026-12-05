@@ -94,6 +94,7 @@ entry takes `wreq-proto` from the branch `viper/wreq-proto-0.2.6`.
 | `idle-prefer-used` | an HTTP/1.1 request checks out the idle connection of its key that has carried a request, the most recently idled of those, before one that has carried none (a connection opened ahead, `pool-preconnect`), so a navigation's later requests reuse its warm connection and leave the one opened ahead idle, as Chrome 158's socket pool reuses a used socket first (Viper's NET-FIRST-NAV-SECOND-CONNECTION-1 measure); with none used idle, the one opened ahead serves | none | fork: `tests/viper_idle_prefer_used.rs`; Viper: `viper-net::preconnect_top_up a_first_navigation_s_next_request_takes_the_page_s_connection_and_leaves_the_top_up_idle` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `h2-connect-order` | an HTTP/2 `CONNECT` stream's fields are sorted by the request's order (`connect-head-fields`) as wreq-proto writes the stream, after it strips the fields HTTP/2 forbids (RFC 9113 section 8.2.2), as an origin request's are, so an order naming a stripped field (`Proxy-Connection`) holds for the rest, `Proxy-Authorization` after `User-Agent` as a browser writes it (Viper's NET-H2-CONNECT-ORDER-1 measure) | none | fork: `tests/viper_h2_proxy.rs`; Viper: `viper-net::proxy_h2_order an_http2_connect_writes_proxy_authorization_where_the_plan_places_it` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `tls-session-facts` | a response's `TlsInfo` (`ClientBuilder::tls_info`) also names what its connection's handshake settled, `TlsInfo::session` (`SessionFacts`): the protocol version, the cipher suite, the key exchange's group and the server's signature scheme as their wire codes (RFC 8446 sections 4.2.1 and 4.2.3, IANA's TLS registries) and whether Encrypted Client Hello was accepted, so a client can report a response's security details | `cdp:security-state` | fork: `tests/viper_tls_session_facts.rs`; Viper: `viper-net::tls_facts a_verified_response_carries_its_chain_and_its_head_the_same_facts` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
+| `h2-proxy-coalesce` | a TLS connection to an HTTPS proxy that selected `h2` and completes once another tunnel has opened an HTTP/2 session to that proxy is dropped before its preface, unused, and its `CONNECT` goes as a new stream of that session, so a proxy's tunnels share one session even when they dial at the same moment (RFC 9113 section 9.1) | none | fork: `tests/viper_h2_proxy_preconnect.rs`; Viper: `viper-net::proxy_h2 two_preconnects_through_an_http2_proxy_share_its_one_session` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 
 ## typed-proxy-errors
 
@@ -161,7 +162,9 @@ handshake with wreq-proto's default settings, the connection driven on the
 runtime's executor. Each tunnel is a `CONNECT` stream on it, carrying the
 proxy's credentials and headers; the destination's TLS runs inside the
 stream. A closed connection is dropped at the next lookup; two tunnels
-opened at the same moment may each open one. When the proxy selected
+opened at the same moment may each open one (since `h2-proxy-coalesce`,
+only when both finish their TLS handshakes before either's session is
+open). When the proxy selected
 another protocol or none, the HTTP/1.1 `CONNECT` runs on the connection
 just made (`TunnelConnector::tunnel_over`, `src/conn/proxy/tunnel.rs`).
 Failures are `ProxyFailure`s with the HTTP/1.1 tunnel's kinds: the
@@ -682,6 +685,20 @@ wire code, with the Encrypted Client Hello outcome, into the public
 transport, the signature of a resumed session) is `None`. Nothing changes
 unless the client asks for `TlsInfo`.
 
+## h2-proxy-coalesce
+
+The HTTP/2 tunnel (`h2-proxy-connect`, `src/conn/proxy/h2.rs`) looked for
+an open session to the proxy only before connecting, so two tunnels that
+dialed the proxy at the same moment, such as a page's connections opened
+ahead of its requests, each finished their TLS handshake and opened a
+session of their own. With the patch a tunnel looks again once its TLS
+connection has selected `h2`: when a session to the proxy has opened
+since, the new connection is dropped before its preface, having sent
+nothing past its handshake, and the tunnel's `CONNECT` is a new stream of
+that session. The session's opening moved to `session`, unchanged. Two
+connections whose handshakes both end before either's session opens
+still each open one.
+
 ## Rebase procedure
 
 1. A new wreq release gets a new branch, `viper/wreq-<version>`, from the
@@ -724,3 +741,4 @@ unless the client asks for `TlsInfo`.
 | NET-FIRST-NAV-SECOND-CONNECTION-1 | the last commit of this range | the patch `idle-prefer-used` |
 | NET-H2-CONNECT-ORDER-1 | the last commit of this range | the patch `h2-connect-order` |
 | CDP-SECURITY-DETAILS-1 | the last commit of this range | the patch `tls-session-facts` |
+| NET-H2-PROXY-PRECONNECT-1 | the last commit of this range | the patch `h2-proxy-coalesce` |

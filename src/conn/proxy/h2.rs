@@ -130,20 +130,14 @@ where
             if stream.ssl().selected_alpn_protocol() != Some(b"h2".as_slice()) {
                 return Ok(Opened::Http1(MaybeHttpsStream::Https(stream)));
             }
-            // VIPER-PATCH(h2-proxy-addresses): the TCP socket's, below TLS.
-            let info = http_info(stream.get_ref());
-            // VIPER-PATCH(proxy-guard-slot): closed with the connection.
-            let addresses = info
-                .as_ref()
-                .map(|info| (info.local_addr, info.remote_addr));
-            let closer = SlotCloser::new(addresses);
-            let slot = closer.slot();
-            // VIPER-PATCH(h2-proxy-profile): with the client's options.
-            let io = TlsConn { stream };
-            let sender = handshake(io, shared.options.clone(), closer).await?;
-            let mut list = shared.open.lock().unwrap_or_else(PoisonError::into_inner);
-            list.push((proxy.clone(), sender.clone(), info.clone(), slot.clone()));
-            (sender, info, slot)
+            // VIPER-PATCH(h2-proxy-coalesce): a connection to the proxy made
+            // beside another that has since opened its session is dropped
+            // before its preface, unused, and the tunnel is a stream of that
+            // session.
+            match find(shared, proxy) {
+                Some(found) => found,
+                None => session(shared, proxy, stream).await?,
+            }
         }
     };
     // VIPER-PATCH(proxy-guard-slot): the stream's failure with the slot.
@@ -152,6 +146,33 @@ where
         streamed.map_err(|error| ProxyFailure::from(error).with_slot(Some(slot.clone())))?;
     // VIPER-PATCH(h2-proxy-addresses): with the socket's addresses.
     Ok(Opened::Stream(H2Tunnel(Mutex::new(upgraded), info, slot)))
+}
+
+// VIPER-PATCH(h2-proxy-coalesce): the session opened on `stream`, the TLS
+// connection to `proxy` that selected `h2`, kept in `shared` for the
+// proxy's later tunnels; moved here from `open` unchanged.
+async fn session<T>(
+    shared: &Shared,
+    proxy: &Intercept,
+    stream: tokio_btls::SslStream<T>,
+) -> Result<(SendRequest<Empty<Bytes>>, Option<HttpInfo>, GuardSlot), TunnelError>
+where
+    T: AsyncRead + AsyncWrite + Connection + Unpin + fmt::Debug + Sync + Send + 'static,
+{
+    // VIPER-PATCH(h2-proxy-addresses): the TCP socket's, below TLS.
+    let info = http_info(stream.get_ref());
+    // VIPER-PATCH(proxy-guard-slot): closed with the connection.
+    let addresses = info
+        .as_ref()
+        .map(|info| (info.local_addr, info.remote_addr));
+    let closer = SlotCloser::new(addresses);
+    let slot = closer.slot();
+    // VIPER-PATCH(h2-proxy-profile): with the client's options.
+    let io = TlsConn { stream };
+    let sender = handshake(io, shared.options.clone(), closer).await?;
+    let mut list = shared.open.lock().unwrap_or_else(PoisonError::into_inner);
+    list.push((proxy.clone(), sender.clone(), info.clone(), slot.clone()));
+    Ok((sender, info, slot))
 }
 
 // VIPER-PATCH(proxy-guard-slot): the `CONNECT` stream to `authority` on
