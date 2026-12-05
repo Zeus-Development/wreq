@@ -52,6 +52,9 @@ pub(crate) struct ConnectionDescriptor {
     // VIPER-PATCH(connect-auth-hook): the `CONNECT`'s credentials hook, not
     // part of the key.
     connect_auth: Option<ConnectAuth>,
+    // VIPER-PATCH(h2-request-407-end): whether no request is bound to
+    // the connection (`Client::preconnect`), not part of the key.
+    preconnect: bool,
     connection_id: ConnectionId,
 }
 
@@ -122,6 +125,7 @@ impl ConnectionDescriptor {
             connect_fields,
             proxy_connection: None, // VIPER-PATCH(connect-407-retry)
             connect_auth: None,     // VIPER-PATCH(connect-auth-hook)
+            preconnect: false,      // VIPER-PATCH(h2-request-407-end)
             connection_id,
         }
     }
@@ -138,6 +142,19 @@ impl ConnectionDescriptor {
     pub(crate) fn with_connect_auth(mut self, hook: Option<ConnectAuth>) -> Self {
         self.connect_auth = hook;
         self
+    }
+
+    // VIPER-PATCH(h2-request-407-end): a connection opened ahead of
+    // its requests, with no request bound to it.
+    pub(crate) fn with_preconnect(mut self) -> Self {
+        self.preconnect = true;
+        self
+    }
+
+    // VIPER-PATCH(h2-request-407-end): whether it is one.
+    #[inline]
+    pub(crate) fn preconnect(&self) -> bool {
+        self.preconnect
     }
 
     // VIPER-PATCH(connect-auth-hook): that hook, if any.

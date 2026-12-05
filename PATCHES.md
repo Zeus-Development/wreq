@@ -94,6 +94,7 @@ entry takes `wreq-proto` from the branch `viper/wreq-proto-0.2.6`.
 | `idle-prefer-used` | an HTTP/1.1 request checks out the idle connection of its key that has carried a request, the most recently idled of those, before one that has carried none (a connection opened ahead, `pool-preconnect`), so a navigation's later requests reuse its warm connection and leave the one opened ahead idle, as Chrome 158's socket pool reuses a used socket first (Viper's NET-FIRST-NAV-SECOND-CONNECTION-1 measure); with none used idle, the one opened ahead serves | none | fork: `tests/viper_idle_prefer_used.rs`; Viper: `viper-net::preconnect_top_up a_first_navigation_s_next_request_takes_the_page_s_connection_and_leaves_the_top_up_idle` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `h2-connect-order` | an HTTP/2 `CONNECT` stream's fields are sorted by the request's order (`connect-head-fields`) as wreq-proto writes the stream, after it strips the fields HTTP/2 forbids (RFC 9113 section 8.2.2), as an origin request's are, so an order naming a stripped field (`Proxy-Connection`) holds for the rest, `Proxy-Authorization` after `User-Agent` as a browser writes it (Viper's NET-H2-CONNECT-ORDER-1 measure) | none | fork: `tests/viper_h2_proxy.rs`; Viper: `viper-net::proxy_h2_order an_http2_connect_writes_proxy_authorization_where_the_plan_places_it` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `h2-proxy-coalesce` | a TLS connection to an HTTPS proxy that selected `h2` and completes once another tunnel has opened an HTTP/2 session to that proxy is dropped before its preface, unused, and its `CONNECT` goes as a new stream of that session, so a proxy's tunnels share one session even when they dial at the same moment (RFC 9113 section 9.1) | none | fork: `tests/viper_h2_proxy_preconnect.rs`; Viper: `viper-net::proxy_h2 two_preconnects_through_an_http2_proxy_share_its_one_session` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
+| `h2-request-407-end` | a request's HTTP/2 `CONNECT` stream that a proxy answers 407 is ended at once with an empty `DATA` frame carrying `END_STREAM` (wreq-proto's `h2-connect-refused-stream`), so a stream the proxy already ended closes with no reset while the request's retry with credentials goes on a new stream; a connection opened ahead of its requests (`pool-preconnect`) has its 407 stream reset with `CANCEL`, as no request is bound to it (RFC 9113 sections 5.1, 7 and 8.5; Viper's NET-H2-PROXY-407-STREAM-KEPT-1 measure) | none | fork: `tests/viper_h2_proxy_preconnect.rs`; Viper: `viper-net::proxy_h2 a_preconnects_407_stream_is_cancelled_and_a_requests_is_ended` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 
 ## typed-proxy-errors
 
@@ -686,6 +687,27 @@ that session. The session's opening moved to `session`, unchanged. Two
 connections whose handshakes both end before either's session opens
 still each open one.
 
+## h2-request-407-end
+
+An HTTP/2 tunnel's `CONNECT` answered 407 failed with the challenge's
+fields (`connect-challenge-fields`), and the tunnel dropped the response.
+wreq-proto had dropped the stream's send half, so once nothing referred to
+the stream http2 reset it with `CANCEL`, whether a request waited on the
+tunnel or it was a connection opened ahead (`pool-preconnect`). A proxy's
+407 ends its own half of the stream (`END_STREAM` on its HEADERS); a
+request whose caller answers the challenge retries on a new stream. With
+the patch, `ConnectionDescriptor` carries whether the connection is such a
+preconnect (`with_preconnect`, set by `HttpClient::preconnect`, outside the
+pool key, as `connect-407-retry`'s kept connection is), the connector hands
+it to the tunnel, and the 407 response's `RefusedConnect` (wreq-proto's
+`h2-connect-refused-stream`) closes the stream at once: a request's with
+`end`, an empty `DATA` frame with `END_STREAM`, so it closes with no reset;
+a preconnect's with `cancel`, `RST_STREAM` `CANCEL`, as before. Other
+refused statuses are unchanged. The workspace builds wreq-proto, and the
+http2 it needs, from Viper's branches (`viper/wreq-proto-0.2.6`,
+`viper/http2-0.5.20`) through the root `Cargo.toml`'s `[patch.crates-io]`;
+a Viper build takes both from its own entries at the same revs.
+
 ## Rebase procedure
 
 1. A new wreq release gets a new branch, `viper/wreq-<version>`, from the
@@ -728,3 +750,4 @@ still each open one.
 | NET-FIRST-NAV-SECOND-CONNECTION-1 | the last commit of this range | the patch `idle-prefer-used` |
 | NET-H2-CONNECT-ORDER-1 | the last commit of this range | the patch `h2-connect-order` |
 | NET-H2-PROXY-PRECONNECT-1 | the last commit of this range | the patch `h2-proxy-coalesce` |
+| NET-H2-PROXY-407-STREAM-KEPT-1 | the last commit of this range | the patch `h2-request-407-end` |

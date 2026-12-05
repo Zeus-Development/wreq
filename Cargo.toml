@@ -363,3 +363,9 @@ required-features = ["compio-rt"]
 # dependent's own [patch.crates-io] entry does the same for its build.
 [patch.crates-io]
 btls-sys = { git = "https://github.com/Zeus-Development/wreq", rev = "124d063d5ad9ec52f2c5c92292df64ef24e7d269" }
+# VIPER-PATCH(h2-request-407-end): and wreq-proto from Viper's branch
+# viper/wreq-proto-0.2.6 (its patch h2-connect-refused-stream), with the
+# http2 that branch builds with (viper/http2-0.5.20), as a Viper build takes
+# both from its own entries at the same revs.
+wreq-proto = { git = "https://github.com/Zeus-Development/wreq", rev = "f0051301fd689462012404a7813dfe2083326d99" }
+http2 = { git = "https://github.com/Zeus-Development/wreq", rev = "ff2d27428ecc2e8ea74127513401c152f584ec89" }
