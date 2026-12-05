@@ -369,5 +369,5 @@ btls-sys = { git = "https://github.com/Zeus-Development/wreq", rev = "124d063d5a
 # both from its own entries at the same revs.
 # VIPER-PATCH(pool-retire): at that branch's h2-retire and http2's
 # retire-quiet, which close a retired HTTP/2 connection without a GOAWAY.
-wreq-proto = { git = "https://github.com/Zeus-Development/wreq", rev = "2483503026b0b733da9a82c8605e52c575344abd" }
+wreq-proto = { git = "https://github.com/Zeus-Development/wreq", rev = "d36679796c0022e6aecac3bd58942300578e0bef" }
 http2 = { git = "https://github.com/Zeus-Development/wreq", rev = "d73d2504482a3265ada8f16f80585570a3774e38" }
