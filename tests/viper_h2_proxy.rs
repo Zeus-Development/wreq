@@ -442,6 +442,62 @@ async fn an_order_naming_a_stripped_field_holds_for_the_credentials() {
     }
 }
 
+// VIPER-PATCH(h2-connect-order): an h2 origin's request inside an HTTP/2
+// tunnel keeps its own order, as before: its fields are sorted after the
+// strip already, so a stripped field named first moves nothing.
+#[tokio::test]
+async fn an_origin_requests_order_inside_an_http2_tunnel_is_unchanged() {
+    let named = Names::default();
+    let origin = origin_naming(Arc::clone(&named)).await;
+    let proxy = proxy(H2_AND_HTTP1, None).await;
+    let config = wreq::Proxy::all(&proxy.url).unwrap().alpn_protocols(BOTH);
+    let client = Client::builder()
+        .proxy(config)
+        .tls_cert_verification(false)
+        .build()
+        .unwrap();
+    let mut order = wreq::header::OrigHeaderMap::new();
+    for name in ["Proxy-Connection", "User-Agent", "X-First"] {
+        order.insert(name);
+    }
+    let request = client.get(format!("https://127.0.0.1:{origin}/"));
+    let request = request
+        .header("x-first", "1")
+        .header("proxy-connection", "keep-alive")
+        .header("user-agent", "Agent/1")
+        .orig_headers(order);
+    assert_eq!(request.send().await.unwrap().text().await.unwrap(), "ok");
+    let ours = ["proxy-connection", "user-agent", "x-first"];
+    let names = named.lock().unwrap();
+    let sent: Vec<&str> = (names.iter().flatten())
+        .map(String::as_str)
+        .filter(|name| ours.contains(name))
+        .collect();
+    assert_eq!(sent, ["user-agent", "x-first"]);
+}
+
+/// An h2-only TLS origin answering `ok`, keeping each request's field names
+/// in `named`.
+async fn origin_naming(named: Names) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let context = context(b"\x02h2", Arc::default());
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let tls = accept_tls(&context, stream).await;
+            let named = Arc::clone(&named);
+            let answer = service_fn(move |request: Request<Incoming>| {
+                let keys = request.headers().keys().map(|name| name.to_string());
+                named.lock().unwrap().push(keys.collect());
+                async { Ok::<_, io::Error>(Response::new(Full::new(Bytes::from("ok")))) }
+            });
+            let conn = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+            tokio::spawn(conn.serve_connection(TokioIo::new(tls), answer));
+        }
+    });
+    port
+}
+
 // VIPER-PATCH(preconnect-connect-fields): a tunnel opened ahead with a
 // request's `CONNECT` fields and order is keyed as that request's, so the
 // request takes it (one `CONNECT` in all), over HTTP/2 and HTTP/1.1; a
