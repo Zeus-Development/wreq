@@ -367,5 +367,7 @@ btls-sys = { git = "https://github.com/Zeus-Development/wreq", rev = "124d063d5a
 # viper/wreq-proto-0.2.6 (its patch h2-connect-refused-stream), with the
 # http2 that branch builds with (viper/http2-0.5.20), as a Viper build takes
 # both from its own entries at the same revs.
-wreq-proto = { git = "https://github.com/Zeus-Development/wreq", rev = "0359a4f7acf5f1bf04b9e31e0d6d69eb9d9bb167" }
-http2 = { git = "https://github.com/Zeus-Development/wreq", rev = "ff2d27428ecc2e8ea74127513401c152f584ec89" }
+# VIPER-PATCH(pool-retire): at that branch's h2-retire and http2's
+# retire-quiet, which close a retired HTTP/2 connection without a GOAWAY.
+wreq-proto = { git = "https://github.com/Zeus-Development/wreq", rev = "dec564d7c13f451ba83115cf9dedfcc144d99a74" }
+http2 = { git = "https://github.com/Zeus-Development/wreq", rev = "4ea425c5c236dfb59ca48d5d9cdb44cc9c39bf5e" }

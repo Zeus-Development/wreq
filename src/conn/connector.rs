@@ -127,6 +127,12 @@ impl ConnectorBuilder {
         }
     }
 
+    // VIPER-PATCH(pool-retire): the open HTTP/2 proxy connections, shared
+    // with the client that retires them.
+    pub(crate) fn h2_proxies(&self) -> proxy::h2::Shared {
+        self.config.h2_proxies.clone()
+    }
+
     // VIPER-PATCH(h2-proxy-profile): the HTTP/2 options of the client's
     // connections to proxies that select `h2`, the same as to origins.
     pub(crate) fn http2_options(mut self, options: Option<Http2Options>) -> ConnectorBuilder {

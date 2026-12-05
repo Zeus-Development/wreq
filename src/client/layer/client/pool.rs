@@ -14,7 +14,7 @@ use std::{
 };
 
 use lru::LruCache;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use wreq_proto::rt::{Executor as _, Timer as _};
 
 use crate::{
@@ -39,6 +39,9 @@ pub trait Poolable: Unpin + Send + Sized + 'static {
     /// Allows for HTTP/2 to return a shared reservation.
     fn reserve(self) -> Reservation<Self>;
     fn can_share(&self) -> bool;
+    // VIPER-PATCH(pool-retire): told when its pool retires it, so an HTTP/2
+    // connection closes quietly once its streams end.
+    fn retire(&self) {}
 }
 
 pub trait Key: Eq + Hash + Clone + Debug + Unpin + Send + 'static {}
@@ -96,6 +99,11 @@ struct PoolInner<T, K: Eq + Hash> {
     exec: Executor,
     timer: Timer,
     timeout: Option<Duration>,
+    // VIPER-PATCH(pool-retire): bumped by `Pool::retire`; a connection
+    // checked out under an older generation is never pooled again.
+    generation: u64,
+    // VIPER-PATCH(pool-retire): wakes the connects in progress at a retire.
+    retired: Arc<Notify>,
 }
 
 // This is because `Weak::new()` *allocates* space for `T`, even if it
@@ -129,6 +137,8 @@ impl<T, K: Key> Pool<T, K> {
                 exec,
                 timer,
                 timeout: config.idle_timeout,
+                generation: 0,                 // VIPER-PATCH(pool-retire)
+                retired: Arc::new(Notify::new()), // VIPER-PATCH(pool-retire)
             })))
         } else {
             None
@@ -139,6 +149,42 @@ impl<T, K: Key> Pool<T, K> {
 
     pub(crate) fn is_enabled(&self) -> bool {
         self.inner.is_some()
+    }
+
+    // VIPER-PATCH(pool-retire): the pool's generation, 0 without a pool.
+    fn generation(&self) -> u64 {
+        self.inner.as_ref().map_or(0, |inner| inner.lock().generation)
+    }
+
+    // VIPER-PATCH(pool-retire): what a connect in progress waits on to be
+    // made again after a retire; `None` without a pool.
+    pub(crate) fn retire_signal(&self) -> Option<Arc<Notify>> {
+        self.inner.as_ref().map(|inner| inner.lock().retired.clone())
+    }
+
+    // VIPER-PATCH(pool-retire): a client retires its pooled connections
+    // at once, as a browser does when its certificate verifier changes:
+    // the idle ones are dropped (an HTTP/1.1 socket closes; an HTTP/2
+    // connection, which stays here while its streams run, is retired and
+    // closes without a GOAWAY once no stream holds it), those checked out
+    // now keep their requests but never come back, and the connects in
+    // progress are made again (`HttpClient::connect_to`).
+    /// Retires the pool's connections; returns how many idle connections
+    /// were dropped.
+    pub fn retire(&self) -> usize {
+        let Some(enabled) = self.inner.as_ref() else {
+            return 0;
+        };
+        let mut inner = enabled.lock();
+        inner.generation = inner.generation.wrapping_add(1);
+        let mut dropped = 0;
+        for (_, list) in inner.idle.iter() {
+            dropped += list.len();
+            list.iter().for_each(|entry| entry.value.retire());
+        }
+        inner.idle.clear();
+        inner.retired.notify_waiters();
+        dropped
     }
 }
 
@@ -252,6 +298,7 @@ impl<T: Poolable, K: Key> Pool<T, K> {
             carried: false, // VIPER-PATCH(idle-prefer-used)
             pool: pool_ref,
             value: Some(value),
+            generation: self.generation(), // VIPER-PATCH(pool-retire)
         }
     }
 
@@ -279,6 +326,7 @@ impl<T: Poolable, K: Key> Pool<T, K> {
             key: key.clone(),
             pool: pool_ref,
             value: Some(value),
+            generation: self.generation(), // VIPER-PATCH(pool-retire)
         }
     }
 }
@@ -556,6 +604,9 @@ pub struct Pooled<T: Poolable, K: Key> {
     carried: bool,
     key: K,
     pool: WeakOpt<Mutex<PoolInner<T, K>>>,
+    // VIPER-PATCH(pool-retire): the pool's generation when it was checked
+    // out; after a retire it is not put back.
+    generation: u64,
 }
 
 impl<T: Poolable, K: Key> Pooled<T, K> {
@@ -607,6 +658,11 @@ impl<T: Poolable, K: Key> Drop for Pooled<T, K> {
 
             if let Some(pool) = self.pool.upgrade() {
                 let mut inner = pool.lock();
+                // VIPER-PATCH(pool-retire): retired since its checkout.
+                if inner.generation != self.generation {
+                    trace!("pool retired, dropping pooled ({:?})", self.key);
+                    return;
+                }
                 inner.put(&self.key, (value, self.carried), &pool); // VIPER-PATCH(idle-prefer-used)
             } else if !value.can_share() {
                 trace!("pool dropped, dropping pooled ({:?})", self.key);

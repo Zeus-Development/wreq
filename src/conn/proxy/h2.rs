@@ -82,6 +82,21 @@ type Open = (
     GuardSlot,
 );
 
+// VIPER-PATCH(pool-retire): the client's open HTTP/2 connections to
+// proxies are retired with its pool.
+impl Shared {
+    /// Forgets the open connections, so the next tunnel opens a new one;
+    /// each closes once its tunnels have ended. Returns how many there were.
+    pub(crate) fn retire(&self) -> usize {
+        let mut list = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        let open = std::mem::take(&mut *list);
+        // Each closes without a GOAWAY once its tunnels end (wreq-proto's
+        // `h2-retire`); a dropped idle tunnel resets its stream.
+        open.iter().for_each(|(_, _, sender, _, _)| sender.retire());
+        open.len()
+    }
+}
+
 /// A tunnel's first leg: a `CONNECT` stream, or a connection to the proxy
 /// that did not select `h2`, for an HTTP/1.1 `CONNECT`.
 pub(crate) enum Opened<T> {

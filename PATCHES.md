@@ -98,6 +98,7 @@ entry takes `wreq-proto` from the branch `viper/wreq-proto-0.2.6`.
 | `h2-request-407-end` | a request's HTTP/2 `CONNECT` stream that a proxy answers 407 is ended at once with an empty `DATA` frame carrying `END_STREAM` (wreq-proto's `h2-connect-refused-stream`), so a stream the proxy already ended closes with no reset while the request's retry with credentials goes on a new stream; a connection opened ahead of its requests (`pool-preconnect`) has its 407 stream reset with `CANCEL`, as no request is bound to it (RFC 9113 sections 5.1, 7 and 8.5; Viper's NET-H2-PROXY-407-STREAM-KEPT-1 measure) | none | fork: `tests/viper_h2_proxy_preconnect.rs`; Viper: `viper-net::proxy_h2 a_preconnects_407_stream_is_cancelled_and_a_requests_is_ended` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `proxy-session-resume` | a connection to an HTTPS proxy offers a TLS session (RFC 8446 section 4.2.11) the proxy gave an earlier connection of the same request group (the client's partition), from a store of the proxies' own (`ClientBuilder::tls_proxy_session_cache`), apart from the origins', each session taken once (RFC 8446 appendix C.4), with `TlsOptions`' `pre_shared_key` on; unset, no proxy connection offers one, as before, so a client resumes its proxy's session as a browser does (Viper's NET-PROXY-TLS-RESUME-1 measure) | none | fork: `tests/viper_proxy_session.rs`; Viper: `viper-net::proxy_resume a_later_proxy_connection_of_its_partition_resumes_the_proxys_session` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `h2-proxy-partition` | an HTTP/2 session to an HTTPS proxy (`h2-proxy-connect`) is kept for the request group (the client's partition) of the tunnel that opened it, so a tunnel of another group, a request's or a preconnect's, opens its own TLS connection and session to that proxy rather than a stream of the first group's, so two partitions never share one connection to a proxy (Viper's NET-PROXY-TLS-RESUME-1 measure) | none | fork: `tests/viper_h2_proxy_preconnect.rs`; Viper: `viper-net::proxy_h2 two_partitions_fetches_open_two_http2_connections_to_the_proxy` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
+| `pool-retire` | a client may retire its pooled connections at once (`Client::retire_pooled`), as a browser does when its certificate verifier changes: idle connections are dropped, each open HTTP/2 connection (to an origin or a proxy) is retired so it closes without a GOAWAY once its streams end (wreq-proto's `h2-retire`, http2's `retire-quiet`), a connection checked out at the retire carries its request to its end and is not pooled again (a pool generation), and a connect in progress is dropped and made again once; TLS session stores are kept | none | fork: `tests/viper_pool_retire.rs`; Viper: `viper-net::retire a_retired_sessions_idle_connection_closes_and_its_in_flight_request_completes` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 
 ## typed-proxy-errors
 
@@ -763,6 +764,32 @@ connection and session; a preconnect (`grouped-preconnect`) is keyed by its
 group as a request of that group is. A client that groups no request keeps
 one session per proxy, as before.
 
+## pool-retire
+
+wreq had no way to retire a client's pooled connections: its pool kept idle
+connections until they expired or closed, and an HTTP/2 connection stayed
+shared while it was open. With the patch, `Client::retire_pooled` retires
+them now, as a browser does when its certificate verifier changes. The pool
+(`Pool::retire`) bumps a generation and empties its idle lists: an idle
+HTTP/1.1 connection is dropped, which closes it; an HTTP/2 connection, which
+stays in the idle list while its streams run, is first retired through
+wreq-proto's `h2-retire` (http2's `retire-quiet`), so it closes without a
+GOAWAY once its streams end, and requests in flight on it go on. A
+connection checked out before the retire carries its request to its end and
+is then not put back (`Pooled` keeps the generation it was checked out
+under). A connect in progress when the pool retires (`HttpClient::connect_to`
+waits on the pool's `retire_signal`) is dropped where it stands, mid
+handshake or not, and made again once, so its request goes on a connection
+of the new generation; the HTTP/2 connecting lock it holds stays with it.
+The client's open HTTP/2 connections to proxies (`h2-proxy-connect`'s
+`proxy::h2::Shared`) are retired and forgotten too, so the next tunnel opens
+a new one; an idle tunneled connection dropped from the pool resets its
+`CONNECT` stream with `CANCEL`. The TLS session stores, origins' and
+proxies', are untouched, so the new connections resume. `retire_pooled`
+returns how many idle connections and proxy connections it dropped. The
+workspace builds wreq-proto at its branch's `h2-retire` and http2 at its
+branch's `retire-quiet`.
+
 ## Rebase procedure
 
 1. A new wreq release gets a new branch, `viper/wreq-<version>`, from the
@@ -809,3 +836,4 @@ one session per proxy, as before.
 | NET-H2-PROXY-407-STREAM-KEPT-1 | the last commit of this range | the patch `h2-request-407-end` |
 | NET-PROXY-TLS-RESUME-1 | the last commit of this range | the patch `proxy-session-resume` |
 | NET-H2-PROXY-PARTITION-1 | the last commit of this range | the patch `h2-proxy-partition` |
+| NET-CERT-VERIFIER-FLUSH-1 | the last commit of this range | the patch `pool-retire`, and the workspace's wreq-proto and http2 at their branches' `h2-retire` and `retire-quiet` |

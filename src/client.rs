@@ -161,6 +161,8 @@ pub struct Client(
     // VIPER-PATCH(pool-preconnect): the connection layer under the
     // service, whose pool `Client::preconnect` fills.
     Arc<HttpClient<Connector, Body>>,
+    // VIPER-PATCH(pool-retire): its open HTTP/2 connections to proxies.
+    crate::conn::proxy::h2::Shared,
 );
 
 /// A [`ClientBuilder`] can be used to create a [`Client`] with custom configuration.
@@ -514,6 +516,23 @@ impl Client {
         futures_util::future::join_all(connections)
     }
 
+    // VIPER-PATCH(pool-retire): a client retires its pooled connections at
+    // once, as a browser does when its certificate verifier changes.
+    /// Retires the client's pooled connections now: each idle connection
+    /// is dropped (an HTTP/1.1 connection closes, an HTTP/2 one closes once
+    /// no request holds it), as is each open HTTP/2 connection to a proxy,
+    /// so later requests and tunnels open new connections. A request in
+    /// flight keeps its connection to its end, and the connection is not
+    /// pooled again. A connection still being made joins the pool as
+    /// usual. The TLS session caches are kept, so a new connection resumes
+    /// as it would have.
+    ///
+    /// Returns how many idle connections and proxy connections were
+    /// dropped.
+    pub fn retire_pooled(&self) -> usize {
+        self.1.retire() + self.2.retire()
+    }
+
     /// Executes a `Request`.
     ///
     /// A `Request` can be built manually with `Request::new()` or obtained
@@ -587,6 +606,9 @@ impl ClientBuilder {
         if config.auto_sys_proxy {
             config.proxies.push(ProxyMatcher::system());
         }
+
+        // VIPER-PATCH(pool-retire): the connector's HTTP/2 proxy connections.
+        let h2_proxies;
 
         // Create base client service
         let service = {
@@ -674,7 +696,9 @@ impl ClientBuilder {
                     // VIPER-PATCH(local-port-bind): every socket asks it.
                     http.set_source_port(config.tcp_source_port);
                 })
-                .build(config.tls_options, config.connector_layers)?;
+                ;
+            h2_proxies = connector.h2_proxies(); // VIPER-PATCH(pool-retire)
+            let connector = connector.build(config.tls_options, config.connector_layers)?;
 
             #[allow(unused_mut)]
             let mut builder = HttpClient::builder(config.executor);
@@ -752,7 +776,7 @@ impl ClientBuilder {
             }
         };
 
-        Ok(Client(Arc::new(client), preconnector)) // VIPER-PATCH(pool-preconnect)
+        Ok(Client(Arc::new(client), preconnector, h2_proxies)) // VIPER-PATCH(pool-preconnect)
     }
 
     // Runtime options

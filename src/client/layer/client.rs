@@ -629,8 +629,11 @@ where
                     return Either::Right(futures_util::future::err(e!(Canceled)));
                 }
             };
+            // VIPER-PATCH(pool-retire): a connect still in progress when the
+            // pool retires is dropped and made again, once.
+            let retired = pool.retire_signal();
             Either::Left(
-                Oneshot::new(connector, descriptor)
+                Box::pin(connect_once_more(connector, descriptor, retired))
                     .map_err(|src| Error::new(ErrorKind::Connect, src))
                     .and_then(move |io| {
                         let connected = io.connected();
@@ -784,6 +787,33 @@ where
     }
 }
 
+// VIPER-PATCH(pool-retire): a connect the pool's retire interrupts is
+// dropped where it stands (its socket closes, mid-handshake or not) and made
+// again once, so its request goes on a connection of the new generation, as a
+// browser restarts the connects its pool flushes.
+async fn connect_once_more<C>(
+    connector: C,
+    descriptor: ConnectionDescriptor,
+    retired: Option<std::sync::Arc<tokio::sync::Notify>>,
+) -> Result<C::Response, C::Error>
+where
+    C: tower::Service<ConnectionDescriptor> + Clone,
+{
+    let Some(retired) = retired else {
+        return Oneshot::new(connector, descriptor).await;
+    };
+    let notified = retired.notified();
+    let first = Oneshot::new(connector.clone(), descriptor.clone());
+    let (notified, first) = (std::pin::pin!(notified), std::pin::pin!(first));
+    match futures_util::future::select(notified, first).await {
+        Either::Right((connected, _)) => connected,
+        Either::Left(((), _interrupted)) => {
+            trace!("pool retired during a connect, connecting again");
+            Oneshot::new(connector, descriptor).await
+        }
+    }
+}
+
 impl<C, B> tower::Service<Request<B>> for HttpClient<C, B>
 where
     C: tower::Service<ConnectionDescriptor> + Clone + Send + Sync + 'static,
@@ -804,6 +834,18 @@ where
 
     fn call(&mut self, req: Request<B>) -> Self::Future {
         self.request(req)
+    }
+}
+
+// VIPER-PATCH(pool-retire): `Client::retire_pooled`'s pool half.
+impl<C, B> HttpClient<C, B> {
+    /// Retires the pool's connections (`Pool::retire`); returns how many
+    /// idle ones were dropped.
+    pub(crate) fn retire(&self) -> usize
+    where
+        B: Send + 'static,
+    {
+        self.pool.retire()
     }
 }
 
@@ -915,6 +957,14 @@ where
                 };
                 pool::Reservation::Shared(a, b)
             }
+        }
+    }
+
+    // VIPER-PATCH(pool-retire): an HTTP/2 connection closes without a
+    // GOAWAY once its streams end (wreq-proto's `h2-retire`).
+    fn retire(&self) {
+        if let PoolTx::Http2(ref tx) = self.tx {
+            tx.retire();
         }
     }
 
