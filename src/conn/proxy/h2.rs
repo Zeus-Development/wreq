@@ -42,6 +42,8 @@ use crate::{
     // VIPER-PATCH(h2-proxy-addresses): the socket's addresses.
     conn::{Connected, Connection, TlsConn, http::HttpInfo, tls_info::TlsInfoFactory},
     ext::UriExt,
+    // VIPER-PATCH(h2-proxy-partition): a request's group.
+    group::Group,
     // VIPER-PATCH(connect-head-fields): the `CONNECT` head's order.
     header::OrigHeaderMap,
     proxy::matcher::Intercept,
@@ -57,6 +59,8 @@ use crate::{
 /// next tunnel looks for its proxy.
 // VIPER-PATCH(h2-proxy-profile): with the options they open with.
 // VIPER-PATCH(h2-proxy-addresses): each with its socket's addresses.
+// VIPER-PATCH(h2-proxy-partition): one per proxy and request group (the
+// partition), so two partitions' tunnels never share a session.
 #[derive(Clone, Default)]
 pub(crate) struct Shared {
     open: Arc<Mutex<Vec<Open>>>,
@@ -69,8 +73,10 @@ pub(crate) struct Shared {
 // VIPER-PATCH(h2-proxy-addresses): an open connection: its proxy, its
 // sender and its socket's addresses.
 // VIPER-PATCH(proxy-guard-slot): and its socket's slot.
+// VIPER-PATCH(h2-proxy-partition): and the request group it was opened for.
 type Open = (
     Intercept,
+    Group,
     SendRequest<Empty<Bytes>>,
     Option<HttpInfo>,
     GuardSlot,
@@ -94,9 +100,11 @@ pub(crate) enum Opened<T> {
 /// proxy reset the stream.
 // VIPER-PATCH(proxy-guard-slot): as a `ProxyFailure`, with the shared
 // connection's slot once it is made.
+// VIPER-PATCH(h2-proxy-partition): the shared connection is the one opened
+// for the request's group (`partition`), else a new one is opened for it.
 pub(crate) async fn open<S, T>(
     shared: &Shared,
-    proxy: &Intercept,
+    (proxy, partition): (&Intercept, &Group),
     // VIPER-PATCH(connect-head-fields): the head's order too.
     // VIPER-PATCH(connect-auth-hook): and the credentials hook.
     (alpn, fields, order, auth): (
@@ -121,7 +129,9 @@ where
     let authority = format!("{host}:{}", dst.port_or_default());
     // VIPER-PATCH(h2-proxy-addresses): with the socket's addresses.
     // VIPER-PATCH(proxy-guard-slot): and its slot.
-    let (sender, info, slot) = match find(shared, proxy) {
+    // VIPER-PATCH(h2-proxy-partition): in the request's group.
+    let key = (proxy, partition);
+    let (sender, info, slot) = match find(shared, key) {
         Some(found) => found,
         None => {
             connector.proxy_alpn(alpn);
@@ -139,9 +149,9 @@ where
             // beside another that has since opened its session is dropped
             // before its preface, unused, and the tunnel is a stream of that
             // session.
-            match find(shared, proxy) {
+            match find(shared, key) {
                 Some(found) => found,
-                None => session(shared, proxy, stream).await?,
+                None => session(shared, key, stream).await?,
             }
         }
     };
@@ -158,9 +168,10 @@ where
 // VIPER-PATCH(h2-proxy-coalesce): the session opened on `stream`, the TLS
 // connection to `proxy` that selected `h2`, kept in `shared` for the
 // proxy's later tunnels; moved here from `open` unchanged.
+// VIPER-PATCH(h2-proxy-partition): kept for `partition`'s tunnels only.
 async fn session<T>(
     shared: &Shared,
-    proxy: &Intercept,
+    (proxy, partition): (&Intercept, &Group),
     stream: tokio_btls::SslStream<T>,
 ) -> Result<(SendRequest<Empty<Bytes>>, Option<HttpInfo>, GuardSlot), TunnelError>
 where
@@ -178,7 +189,16 @@ where
     let io = TlsConn { stream };
     let sender = handshake(io, shared.options.clone(), closer).await?;
     let mut list = shared.open.lock().unwrap_or_else(PoisonError::into_inner);
-    list.push((proxy.clone(), sender.clone(), info.clone(), slot.clone()));
+    // VIPER-PATCH(h2-proxy-partition): with the group it is opened for.
+    let group = partition.clone();
+    let open = (
+        proxy.clone(),
+        group,
+        sender.clone(),
+        info.clone(),
+        slot.clone(),
+    );
+    list.push(open);
     Ok((sender, info, slot))
 }
 
@@ -261,14 +281,16 @@ fn failed(error: impl Into<BoxError>) -> TunnelError {
 /// A clone of `proxy`'s open connection, after dropping closed ones.
 // VIPER-PATCH(h2-proxy-addresses): with its socket's addresses.
 // VIPER-PATCH(proxy-guard-slot): and its slot.
+// VIPER-PATCH(h2-proxy-partition): the one opened for `partition`.
 fn find(
     shared: &Shared,
-    proxy: &Intercept,
+    (proxy, partition): (&Intercept, &Group),
 ) -> Option<(SendRequest<Empty<Bytes>>, Option<HttpInfo>, GuardSlot)> {
     let mut list = shared.open.lock().unwrap_or_else(PoisonError::into_inner);
-    list.retain(|(_, sender, _, _)| !sender.is_closed());
-    let found = list.iter().find(|(key, ..)| key == proxy);
-    found.map(|(_, sender, info, slot)| (sender.clone(), info.clone(), slot.clone()))
+    list.retain(|(_, _, sender, _, _)| !sender.is_closed());
+    let same = |open: &&Open| open.0 == *proxy && open.1 == *partition;
+    let found = list.iter().find(same);
+    found.map(|(_, _, sender, info, slot)| (sender.clone(), info.clone(), slot.clone()))
 }
 
 // VIPER-PATCH(h2-proxy-addresses): the local and peer addresses `io`'s

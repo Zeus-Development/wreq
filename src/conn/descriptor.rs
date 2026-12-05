@@ -168,6 +168,13 @@ impl ConnectionDescriptor {
         Key::new(ConnectionId(Arc::new((group, AtomicU64::new(u64::MIN)))))
     }
 
+    // VIPER-PATCH(h2-proxy-partition): the request's own group, which an
+    // HTTP/2 session to a proxy is kept for.
+    #[inline]
+    pub(crate) fn partition(&self) -> &Group {
+        &self.partition
+    }
+
     // VIPER-PATCH(h2-request-407-end): whether it is one.
     #[inline]
     pub(crate) fn preconnect(&self) -> bool {

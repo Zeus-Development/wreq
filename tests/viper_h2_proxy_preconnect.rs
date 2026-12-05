@@ -5,7 +5,9 @@
 //! completes once a session to it exists is dropped unused and its `CONNECT`
 //! goes on that session; a preconnect's `CONNECT` stream answered 407 is
 //! reset with `CANCEL`, a request's is ended with an empty `DATA` frame
-//! carrying `END_STREAM`, with no reset.
+//! carrying `END_STREAM`, with no reset. VIPER-PATCH(h2-proxy-partition):
+//! the session is one per request group, so two groups' tunnels, requests
+//! or preconnects, go on two connections to the proxy.
 
 use std::{
     io,
@@ -38,7 +40,7 @@ use tokio::{
     sync::watch,
 };
 use tokio_btls::SslStream;
-use wreq::{Client, ProxyFailure, ProxyFailureKind, tls::AlpnProtocol};
+use wreq::{Client, Group, ProxyFailure, ProxyFailureKind, tls::AlpnProtocol};
 
 const H2_AND_HTTP1: &[u8] = b"\x02h2\x08http/1.1";
 const HTTP1_ONLY: &[u8] = b"\x08http/1.1";
@@ -363,4 +365,48 @@ async fn a_requests_407_stream_is_ended_with_end_stream_not_reset() {
     assert_eq!(proxy.opened(0), [1, 3]);
     assert_eq!(proxy.ended(0), [1]);
     assert_eq!(proxy.resets(0), [(3, CANCEL)]);
+}
+
+/// A `GET` of `port`'s origin in `group`, which must answer `ok`.
+async fn get_in(client: &Client, port: u16, group: &str) {
+    let url = format!("https://127.0.0.1:{port}/");
+    let request = client.get(url).group(Group::new(group.to_owned()));
+    let body = request.send().await.unwrap().text().await.unwrap();
+    assert_eq!(body, "ok");
+}
+
+/// VIPER-PATCH(h2-proxy-partition): a request of group `b` gets its own
+/// connection to the proxy and is stream 1 of it, while group `a`'s
+/// tunnels to two origins are streams 1 and 3 of the first. Before the
+/// patch, `b`'s tunnel was stream 5 of `a`'s session, on one connection.
+#[tokio::test]
+async fn two_groups_requests_open_two_sessions_to_the_proxy() {
+    let (one, two, proxy) = (origin().await, origin().await, proxy(false, false).await);
+    let client = client(&proxy);
+    get_in(&client, one, "a").await;
+    get_in(&client, two, "a").await;
+    get_in(&client, one, "b").await;
+    assert_eq!(proxy.accepted.load(Ordering::SeqCst), 2);
+    assert_eq!(proxy.opened(0), [1, 3]);
+    assert_eq!(proxy.opened(1), [1]);
+}
+
+/// VIPER-PATCH(h2-proxy-partition): a preconnect in group `b` opens its own
+/// session to the proxy, and group `a`'s request after them goes on the
+/// session `a`'s preconnect opened. Before the patch, both preconnects were
+/// streams of one session.
+#[tokio::test]
+async fn two_groups_preconnects_open_two_sessions_to_the_proxy() {
+    let (port, proxy) = (origin().await, proxy(false, false).await);
+    let client = client(&proxy);
+    for group in ["a", "b"] {
+        let group = Some(Group::new(group.to_owned()));
+        let outcomes = client.preconnect(target(port), 1, group).await;
+        assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+    }
+    assert_eq!(proxy.accepted.load(Ordering::SeqCst), 2);
+    get_in(&client, port, "a").await;
+    assert_eq!(proxy.accepted.load(Ordering::SeqCst), 2);
+    assert_eq!(proxy.opened(0), [1]);
+    assert_eq!(proxy.opened(1), [1]);
 }
