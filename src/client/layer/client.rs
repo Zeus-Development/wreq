@@ -250,10 +250,8 @@ where
         }
         // VIPER-PATCH(preconnect-connect-fields): the fields the caller gave.
         let (tls, socket) = (tls_options, socket_bind_options);
-        // VIPER-PATCH(h2-preconnect-407-reset): with no request bound to it.
         let descriptor =
-            ConnectionDescriptor::new(uri, group, proxy, version, tls, socket, connect_fields)
-                .with_preconnect();
+            ConnectionDescriptor::new(uri, group, proxy, version, tls, socket, connect_fields);
         let mut this = self.clone();
         this.config.new_connection = true;
         let mut pooled = this.connection_for(descriptor).await?;
