@@ -30,6 +30,8 @@ async fn an_idle_retired_connection_closes_without_a_goaway() {
         let (response, _) = client.send_request(request, true).unwrap();
         let response = conn.drive(response).await.expect("response");
         assert_eq!(response.status(), StatusCode::OK);
+        // Its stream is done once the response is dropped.
+        drop(response);
         client.retire_handle().retire();
         drop(client);
         conn.await.expect("closed");
@@ -58,7 +60,7 @@ async fn a_retired_connections_open_stream_ends_then_it_closes_without_a_goaway(
     };
 
     let client = async move {
-        let (mut client, mut conn) = client::handshake(io).await.expect("handshake");
+        let (mut client, conn) = client::handshake(io).await.expect("handshake");
         let retire = client.retire_handle();
         let request = Request::get("https://example.com/").body(()).unwrap();
         let (response, _) = client.send_request(request, true).unwrap();
@@ -84,9 +86,11 @@ async fn a_connection_not_retired_still_closes_with_a_goaway() {
     h2_support::trace_init!();
     let (io, mut srv) = mock::new();
 
+    // The client sends no request, so it never acks the server's SETTINGS:
+    // read its preface and SETTINGS only, as upstream's tests do.
     let srv = async move {
-        let settings = srv.assert_client_handshake().await;
-        assert_default_settings!(settings);
+        srv.read_preface().await.unwrap();
+        srv.recv_frame(frames::settings()).await;
         srv.recv_frame(frames::go_away(0)).await;
         srv.recv_eof().await;
     };
@@ -107,9 +111,11 @@ async fn retiring_a_closed_connection_does_nothing() {
     h2_support::trace_init!();
     let (io, mut srv) = mock::new();
 
+    // The client sends no request, so it never acks the server's SETTINGS:
+    // read its preface and SETTINGS only, as upstream's tests do.
     let srv = async move {
-        let settings = srv.assert_client_handshake().await;
-        assert_default_settings!(settings);
+        srv.read_preface().await.unwrap();
+        srv.recv_frame(frames::settings()).await;
         srv.recv_frame(frames::go_away(0)).await;
         srv.recv_eof().await;
     };
