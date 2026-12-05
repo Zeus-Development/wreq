@@ -36,6 +36,7 @@ fn extract_tls_info<S>(ssl_stream: &SslStream<S>) -> TlsInfo {
 // VIPER-PATCH(tls-session-facts): RFC 8446 section 4.2.1's version codes,
 // the session's suite and group (`SSL_get_curve_id`), the peer's signature
 // scheme (`SSL_get_peer_signature_algorithm`) and the ECH outcome.
+#[allow(unsafe_code)]
 fn session_facts(ssl: &SslRef) -> SessionFacts {
     let versions = [
         (SslVersion::TLS1_3, 0x0304),
