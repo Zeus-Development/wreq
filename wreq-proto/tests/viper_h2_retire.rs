@@ -23,7 +23,10 @@ const GOAWAY: u8 = 7;
 async fn client_frames(mut server: DuplexStream) -> Vec<u8> {
     server.write_all(&SETTINGS).await.expect("server preface");
     let mut bytes = Vec::new();
-    server.read_to_end(&mut bytes).await.expect("read to the end");
+    server
+        .read_to_end(&mut bytes)
+        .await
+        .expect("read to the end");
     let mut rest = bytes.strip_prefix(PREFACE).expect("the client preface");
     let mut types = Vec::new();
     while rest.len() >= 9 {
@@ -77,9 +80,13 @@ async fn h2_a_retired_connections_request_completes_first() {
             .await
             .expect("server handshake");
         let (_, mut respond) = conn.accept().await.expect("a GET").expect("its headers");
-        let ok = http::Response::builder().status(200).body(()).expect("a 200");
+        let ok = http::Response::builder()
+            .status(200)
+            .body(())
+            .expect("a 200");
         let mut body = respond.send_response(ok, false).expect("200 sent");
-        body.send_data(Bytes::from_static(b"body"), true).expect("its body");
+        body.send_data(Bytes::from_static(b"body"), true)
+            .expect("its body");
         // The connection ends with no further request.
         assert!(conn.accept().await.is_none());
     });
@@ -88,7 +95,9 @@ async fn h2_a_retired_connections_request_completes_first() {
         .await
         .expect("client handshake");
     let conn = tokio::spawn(conn);
-    let request = Request::get("https://origin.test/").body(Empty::new()).expect("a GET");
+    let request = Request::get("https://origin.test/")
+        .body(Empty::new())
+        .expect("a GET");
     let response = client.try_send_request(request);
     client.retire();
     drop(client);
