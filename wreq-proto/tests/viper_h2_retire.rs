@@ -108,6 +108,7 @@ async fn h2_a_retired_connections_request_completes_first() {
         .expect("its body")
         .to_bytes();
     assert_eq!(&body[..], b"body");
-    conn.await.expect("connection task");
+    // The connection task has ended; its own outcome is not this test's.
+    let _closed = conn.await.expect("connection task");
     server.await.expect("server task");
 }
