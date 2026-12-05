@@ -140,9 +140,12 @@ impl AsyncWrite for Tapped {
 }
 
 /// A loopback HTTPS proxy selecting `h2`: its TCP connections in accept
-/// order, each with its tap; with `auth`, a `CONNECT` without
-/// `proxy-authorization` is answered 407 (a HEADERS frame ending the
-/// stream), else 200 and relayed to the target port.
+/// order, each with its tap; each `CONNECT` is answered 200 and relayed to
+/// the target port (hyper), or, with `auth`, 407 by http2's server (a
+/// HEADERS frame ending the stream), the stream kept until the client ends
+/// it, as a recording proxy keeps it: hyper's server resets a `CONNECT` it
+/// answered with another status itself (`NO_ERROR`), before any client
+/// reset.
 struct Proxy {
     url: String,
     accepted: Arc<AtomicUsize>,
@@ -172,12 +175,17 @@ async fn proxy(auth: bool, hold: bool) -> Proxy {
                     first.wait_for(|seen| *seen).await.unwrap();
                 }
                 let tls = accept_tls(&context, stream).await;
+                if auth {
+                    connected.send_replace(true);
+                    return challenge(Tapped(tls, tap)).await;
+                }
                 let serve = service_fn(move |request: Request<Incoming>| {
                     connected.send_replace(true);
-                    connect(request, auth)
+                    connect(request)
                 });
                 let conn = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
-                drop(conn.serve_connection(TokioIo::new(Tapped(tls, tap)), serve).await);
+                let io = TokioIo::new(Tapped(tls, tap));
+                drop(conn.serve_connection(io, serve).await);
             });
         }
     });
@@ -188,18 +196,25 @@ async fn proxy(auth: bool, hold: bool) -> Proxy {
     }
 }
 
-/// One `CONNECT`: 407 without credentials when the proxy asks for them,
-/// else 200 and the stream relayed to the target port.
-async fn connect(request: Request<Incoming>, auth: bool) -> io::Result<Response<Empty<Bytes>>> {
-    let mut response = Response::new(Empty::new());
-    if auth && !request.headers().contains_key("proxy-authorization") {
-        *response.status_mut() = StatusCode::PROXY_AUTHENTICATION_REQUIRED;
-        let challenge = hyper::header::HeaderValue::from_static("Basic realm=\"h2\"");
-        response
-            .headers_mut()
-            .insert("proxy-authenticate", challenge);
-        return Ok(response);
+/// Answers every stream of `io` 407, ending it, and keeps each until the
+/// client ends or resets it.
+async fn challenge(io: Tapped) {
+    let mut conn = http2::server::handshake(io).await.unwrap();
+    let mut kept = Vec::new();
+    while let Some(Ok((request, mut respond))) = conn.accept().await {
+        let challenge = Response::builder()
+            .status(StatusCode::PROXY_AUTHENTICATION_REQUIRED)
+            .header("proxy-authenticate", "Basic realm=\"h2\"")
+            .body(())
+            .unwrap();
+        respond.send_response(challenge, true).unwrap();
+        kept.push((request, respond));
     }
+}
+
+/// One `CONNECT`, answered 200 and relayed to the target port.
+async fn connect(request: Request<Incoming>) -> io::Result<Response<Empty<Bytes>>> {
+    let response = Response::new(Empty::new());
     let port = request.uri().port_u16().unwrap();
     tokio::spawn(async move {
         let mut tunnel = TokioIo::new(hyper::upgrade::on(request).await.unwrap());

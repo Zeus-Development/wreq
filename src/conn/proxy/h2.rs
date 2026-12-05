@@ -18,11 +18,11 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tower::{BoxError, Service};
 use wreq_proto::{
     conn::http2::{Builder, SendRequest},
+    // VIPER-PATCH(h2-preconnect-407-reset): a refused `CONNECT`'s stream.
+    ext::RefusedConnect,
     // VIPER-PATCH(connect-head-fields): sorts the `CONNECT` stream's fields.
     // VIPER-PATCH(h2-connect-order): as the stream is written.
     ext::on_preserve_header,
-    // VIPER-PATCH(h2-preconnect-407-reset): a refused `CONNECT`'s stream.
-    ext::RefusedConnect,
     // VIPER-PATCH(h2-proxy-profile): the client's options.
     http2::Http2Options,
     rt::Executor as _,
