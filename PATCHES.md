@@ -76,6 +76,7 @@ other package, keeps its own version and is not built from this fork.
 | `response-bytes` | an HTTP/1 request whose connection fails before the response head is complete (an end of stream, a failed read or a failed write) learns whether any response byte had arrived, an informational response or part of the head, so a client can tell an unanswered request from a partly answered one when it decides on an automatic retry (RFC 9112 section 9.3.1, RFC 9110 section 9.2.2) | none | fork: `tests/viper_response_bytes.rs`; Viper: `viper-net::resend basic_resends_only_before_any_response_byte` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `h2-informational` | the HTTP/2 client hands each interim (1xx) response, `103 Early Hints` among them, to the request's `on_informational` callback in the order received and before the final response, as the HTTP/1 client does (RFC 9110 section 15.2, RFC 9113 section 8.1) | `adr:net-early-hints` | fork: `tests/viper_h2_informational.rs`; Viper: `viper-net::early_hints http2_early_hints_reach_the_response_in_order` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `h2-priority-order` | the HTTP/2 client sends the requests it holds most urgent first (RFC 9218 section 4.1's urgency; the order sent within one), so their streams open, and their HEADERS frames go out, in that order with ascending ids (RFC 9113 section 5.1.1); and `Http2Options::urgency_priorities` passes http2's per-request HEADERS priority (`h2-stream-priority`) on | `adr:net-h2-priority-order` | fork: `tests/viper_h2_priority_order.rs`; Viper: `viper-net::h2_priority held_requests_are_written_most_urgent_first` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner's approval |
+| `h2-connect-refused-stream` | the HTTP/2 client hands the stream of a `CONNECT` the server answered with a status other than 200 to the caller in the response's extensions (`ext::RefusedConnect`), so a client with no use left for the refused tunnel can reset it with `CANCEL` (RFC 9113 sections 8.5 and 7); uncancelled, the stream stays as before | none | fork: `tests/viper_h2_connect_refused_stream.rs`; Viper: `viper-net::proxy_h2 a_preconnects_407_stream_is_reset_and_the_navigations_is_not` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner's approval |
 | `h2-pipe-sent` | the HTTP/2 client pipes each request it sends at once (its body, its response or its error), even when http2's handle is not ready for another, so a request at the server's concurrent stream limit never waits for a free slot to send its body or to learn its connection ended (needed by http2's `h2-open-at-slot`) | `adr:net-h2-limit-order` (closed with it) | fork: `tests/viper_h2_pipe_sent.rs`; Viper: `viper-net::h2_priority a_connection_closing_at_the_limit_has_its_requests_sent_again` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner's approval |
 
 ## header-count-growth
@@ -181,6 +182,24 @@ sender; http2's `h2-open-at-slot` keeps their wakes apart
 `h2_under_basic_a_request_queued_behind_a_waiting_post_is_sent` and
 `h2_under_basic_a_waiting_post_sends_its_body_when_a_request_follows`.
 
+## h2-connect-refused-stream
+
+The HTTP/2 client (`src/proto/http2/client.rs`) keeps a `CONNECT`'s send
+half beside its response future, so that a 200 turns the stream into the
+upgraded tunnel. On any other status it dropped that half. The server's
+answer may end its own half (a 407 is a HEADERS frame with END_STREAM),
+but the client's stays open, and the caller held only the response's
+receive half, which cannot reset the stream. So a caller that has no use
+left for a refused tunnel, such as a connection opened ahead of any
+request that meets a proxy's 407, could not cancel it. With the patch the
+send half goes into the response's extensions as
+`ext::RefusedConnect` (new, `src/ext/refused_connect.rs`): `cancel`
+resets the stream with `RST_STREAM` `CANCEL`, once, from any clone.
+Uncancelled, the stream is as before: open while its response or a
+clone of the handle is kept, and reset by http2 once nothing refers to
+it, so a caller that does not cancel sees no change. A 200 is
+unchanged.
+
 ## Rebase procedure
 
 1. A new wreq-proto release gets a new branch, `viper/wreq-proto-<version>`,
@@ -208,3 +227,4 @@ sender; http2's `h2-open-at-slot` keeps their wakes apart
 | WREQ-H2-PRIORITY-1 | the last commit of this range | the patch `h2-informational` |
 | WREQ-FORK-4 | the last commit of this range | the patch `h2-priority-order` |
 | HTTP2-LAZY-STREAM-IDS-1 | the last commit of this range | the patch `h2-pipe-sent`, and the workspace's http2 at the http2 branch's `h2-open-at-slot` |
+| NET-H2-PROXY-PRECONNECT-1 | the last commit of this range | the patch `h2-connect-refused-stream` |

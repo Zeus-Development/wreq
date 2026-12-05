@@ -27,6 +27,8 @@ use http2::{
 };
 use http_body::Body;
 use pin_project_lite::pin_project;
+// VIPER-PATCH(h2-connect-refused-stream): a refused `CONNECT`'s stream.
+use crate::ext::RefusedConnect;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::{
@@ -612,6 +614,9 @@ where
                 ping.record_non_data();
 
                 let content_length = headers::content_length_parse_all(res.headers());
+                // VIPER-PATCH(h2-connect-refused-stream): a refused `CONNECT`'s
+                // stream goes with its response, for its caller to cancel.
+                let (send_stream, refused) = refused(send_stream, res.status());
                 if let (Some(mut send_stream), StatusCode::OK) = (send_stream, res.status()) {
                     if content_length.is_some_and(|len| len != 0) {
                         warn!("h2 connect response with non-zero body not supported");
@@ -639,10 +644,14 @@ where
 
                     Poll::Ready(Ok(res))
                 } else {
-                    let res = res.map(|stream| {
+                    let mut res = res.map(|stream| {
                         let ping = ping.for_stream(&stream);
                         Incoming::h2(stream, content_length.into(), ping)
                     });
+                    // VIPER-PATCH(h2-connect-refused-stream)
+                    if let Some(refused) = refused {
+                        res.extensions_mut().insert(refused);
+                    }
                     Poll::Ready(Ok(res))
                 }
             }
@@ -653,6 +662,24 @@ where
                 Poll::Ready(Err((Error::new_h2(err), None::<Request<B>>)))
             }
         }
+    }
+}
+
+/// VIPER-PATCH(h2-connect-refused-stream): the stream of a `CONNECT` the
+/// server answered with a status other than 200, as a [`RefusedConnect`];
+/// `send_stream` as it was otherwise. Upstream dropped it, which leaves the
+/// stream's half open; its caller may now reset it, as a client with no
+/// request left for a refused tunnel does.
+fn refused<D: bytes::Buf + Send + 'static>(
+    send_stream: Option<SendStream<SendBuf<D>>>,
+    status: StatusCode,
+) -> (Option<SendStream<SendBuf<D>>>, Option<RefusedConnect>) {
+    match send_stream {
+        Some(mut send_stream) if status != StatusCode::OK => {
+            let cancel = move || send_stream.send_reset(http2::Reason::CANCEL);
+            (None, Some(RefusedConnect::new(cancel)))
+        }
+        send_stream => (send_stream, None),
     }
 }
 
