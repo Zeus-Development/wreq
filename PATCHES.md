@@ -97,6 +97,7 @@ entry takes `wreq-proto` from the branch `viper/wreq-proto-0.2.6`.
 | `h2-proxy-coalesce` | a TLS connection to an HTTPS proxy that selected `h2` and completes once another tunnel has opened an HTTP/2 session to that proxy is dropped before its preface, unused, and its `CONNECT` goes as a new stream of that session, so a proxy's tunnels share one session even when they dial at the same moment (RFC 9113 section 9.1) | none | fork: `tests/viper_h2_proxy_preconnect.rs`; Viper: `viper-net::proxy_h2 two_preconnects_through_an_http2_proxy_share_its_one_session` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `h2-request-407-end` | a request's HTTP/2 `CONNECT` stream that a proxy answers 407 is ended at once with an empty `DATA` frame carrying `END_STREAM` (wreq-proto's `h2-connect-refused-stream`), so a stream the proxy already ended closes with no reset while the request's retry with credentials goes on a new stream; a connection opened ahead of its requests (`pool-preconnect`) has its 407 stream reset with `CANCEL`, as no request is bound to it (RFC 9113 sections 5.1, 7 and 8.5; Viper's NET-H2-PROXY-407-STREAM-KEPT-1 measure) | none | fork: `tests/viper_h2_proxy_preconnect.rs`; Viper: `viper-net::proxy_h2 a_preconnects_407_stream_is_cancelled_and_a_requests_is_ended` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `proxy-session-resume` | a connection to an HTTPS proxy offers a TLS session (RFC 8446 section 4.2.11) the proxy gave an earlier connection of the same request group (the client's partition), from a store of the proxies' own (`ClientBuilder::tls_proxy_session_cache`), apart from the origins', each session taken once (RFC 8446 appendix C.4), with `TlsOptions`' `pre_shared_key` on; unset, no proxy connection offers one, as before, so a client resumes its proxy's session as Chrome 158 does (Viper's NET-PROXY-TLS-RESUME-1 measure) | none | fork: `tests/viper_proxy_session.rs`; Viper: `viper-net::proxy_resume a_later_proxy_connection_of_its_partition_resumes_the_proxys_session` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
+| `h2-proxy-partition` | an HTTP/2 session to an HTTPS proxy (`h2-proxy-connect`) is kept for the request group (the client's partition) of the tunnel that opened it, so a tunnel of another group, a request's or a preconnect's, opens its own TLS connection and session to that proxy rather than a stream of the first group's, as Chrome 158 opens a new HTTP/2 proxy connection per network partition (Viper's NET-PROXY-TLS-RESUME-1 measure) | none | fork: `tests/viper_h2_proxy_preconnect.rs`; Viper: `viper-net::proxy_h2 two_partitions_fetches_open_two_http2_connections_to_the_proxy` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 
 ## typed-proxy-errors
 
@@ -158,7 +159,8 @@ wreq-proto's HTTP/2 client already sends `CONNECT` (an `:authority` and no
 `:scheme` or `:path`) and turns a 200 answer into an upgraded byte stream,
 but wreq's connector never used it for a proxy. With the patch
 (`src/conn/proxy/h2.rs`), a tunnel through an HTTPS proxy with an ALPN list
-first looks for an open HTTP/2 connection to the same proxy, then opens
+first looks for an open HTTP/2 connection to the same proxy (since
+`h2-proxy-partition`, opened for the same request group), then opens
 one: TLS with the list, and, when the proxy selected `h2`, the HTTP/2
 handshake with wreq-proto's default settings, the connection driven on the
 runtime's executor. Each tunnel is a `CONNECT` stream on it, carrying the
@@ -745,6 +747,22 @@ other in the origins' as before. The store is used only with
 `TlsOptions`' `pre_shared_key` on, which also installs that callback.
 Without a store, the default, no connection to a proxy offers a session.
 
+## h2-proxy-partition
+
+The HTTP/2 tunnel (`h2-proxy-connect`, `src/conn/proxy/h2.rs`) kept one
+open session per proxy (its `Intercept`: URI, credentials, headers), so a
+tunnel of any request group was a stream of the session another group's
+tunnel had opened, and two partitions of a client shared one connection to
+the proxy. With the patch, each open session also keeps the request group
+it was opened for (`ConnectionDescriptor::partition`, the group before the
+destination's URI, version and tunnel fields are added, which
+`proxy-session-resume` added), and both lookups (`find`, before connecting
+and `h2-proxy-coalesce`'s after the TLS handshake) take only a session of
+the tunnel's own proxy and group. A tunnel of a new group opens its own TLS
+connection and session; a preconnect (`grouped-preconnect`) is keyed by its
+group as a request of that group is. A client that groups no request keeps
+one session per proxy, as before.
+
 ## Rebase procedure
 
 1. A new wreq release gets a new branch, `viper/wreq-<version>`, from the
@@ -790,3 +808,4 @@ Without a store, the default, no connection to a proxy offers a session.
 | NET-H2-PROXY-PRECONNECT-1 | the last commit of this range | the patch `h2-proxy-coalesce` |
 | NET-H2-PROXY-407-STREAM-KEPT-1 | the last commit of this range | the patch `h2-request-407-end` |
 | NET-PROXY-TLS-RESUME-1 | the last commit of this range | the patch `proxy-session-resume` |
+| NET-H2-PROXY-PARTITION-1 | the last commit of this range | the patch `h2-proxy-partition` |

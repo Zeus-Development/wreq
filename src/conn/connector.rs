@@ -540,7 +540,9 @@ impl TransportConnector {
                             let shared = &self.config.h2_proxies;
                             let opened = proxy::h2::open(
                                 shared,
-                                &proxy,
+                                // VIPER-PATCH(h2-proxy-partition): in the
+                                // request's group.
+                                (&proxy, descriptor.partition()),
                                 // VIPER-PATCH(connect-head-fields): with the order.
                                 // VIPER-PATCH(connect-auth-hook): and the hook.
                                 // VIPER-PATCH(h2-request-407-end): and
