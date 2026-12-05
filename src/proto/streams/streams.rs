@@ -1,6 +1,6 @@
 use std::{
     fmt, io,
-    sync::Arc,
+    sync::{Arc, Weak},
     task::{Context, Poll, Waker},
 };
 
@@ -103,6 +103,10 @@ struct Inner {
     // VIPER-PATCH(h2-stream-priority): each request's own priority (chosen
     // as its HEADERS is written: VIPER-PATCH(h2-open-at-slot)).
     urgency_priorities: Option<UrgencyPriorities>,
+
+    // VIPER-PATCH(retire-quiet): the client retired the connection, so once
+    // no stream or reference is left it closes without a GOAWAY.
+    retired: bool,
 }
 
 #[derive(Debug)]
@@ -477,6 +481,7 @@ impl Inner {
             priorities: config.priorities,
             // VIPER-PATCH(h2-stream-priority): each request's own priority.
             urgency_priorities: config.urgency_priorities,
+            retired: false, // VIPER-PATCH(retire-quiet)
         }))
     }
 
@@ -1142,10 +1147,47 @@ where
         me.counts.has_streams() || me.refs > 1
     }
 
+    // VIPER-PATCH(retire-quiet): a handle that retires the connection
+    // without being one of its references.
+    pub fn retire_handle(&self) -> RetireHandle {
+        RetireHandle(Arc::downgrade(&self.inner))
+    }
+
+    // VIPER-PATCH(retire-quiet): whether the connection was retired.
+    pub fn is_retired(&self) -> bool {
+        self.inner.lock().retired
+    }
+
     #[cfg(feature = "unstable")]
     pub fn num_wired_streams(&self) -> usize {
         let me = self.inner.lock();
         me.store.num_wired_streams()
+    }
+}
+
+// VIPER-PATCH(retire-quiet): marks a connection retired, from outside its
+// references, and wakes its task so it closes once idle.
+/// Retires the connection of the streams it was taken from.
+#[derive(Clone)]
+pub(crate) struct RetireHandle(Weak<Mutex<Inner>>);
+
+impl RetireHandle {
+    /// Marks the connection retired; nothing once it is gone.
+    pub fn retire(&self) {
+        let Some(inner) = self.0.upgrade() else {
+            return;
+        };
+        let mut me = inner.lock();
+        me.retired = true;
+        if let Some(task) = me.actions.task.take() {
+            task.wake();
+        }
+    }
+}
+
+impl fmt::Debug for RetireHandle {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("RetireHandle(..)")
     }
 }
 

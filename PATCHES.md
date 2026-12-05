@@ -74,6 +74,7 @@ for byte. The upstream commit stays the source of record. Verified on
 | --- | --- | --- | --- | --- | --- |
 | `h2-stream-priority` | each request's HEADERS frame carries its own RFC 9113 section 5.3.2 priority, chosen by the request's RFC 9218 urgency: a weight per urgency, an exclusive flag and a parent rule, in place of the one priority a connection gave every request | `adr:net-h2-priority-order` | fork: `tests/h2-tests/tests/viper_urgency_priorities.rs`; Viper: `viper-net::h2_priority urgency_priorities_set_each_headers_priority_and_parent` | MIT (Viper's own change) | candidate; never offered without the owner's approval |
 | `h2-open-at-slot` | under `urgency_priorities`, a request waits with its caller for a free slot under the server's SETTINGS_MAX_CONCURRENT_STREAMS (RFC 9113 section 5.1.2), so it gets its stream id only then and the caller may hand over its most urgent one first, and each request's HEADERS priority (`h2-stream-priority`) is chosen when the frame is written, from the streams then open | `adr:net-h2-limit-order`, `adr:net-h2-pending-parent` (closed by it) | fork: `tests/h2-tests/tests/viper_open_at_slot.rs`; Viper: `viper-net::h2_priority at_the_limit_the_most_urgent_request_takes_the_free_slot_on_the_streams_then_open` | MIT (Viper's own change) | candidate; never offered without the owner's approval |
+| `retire-quiet` | a client may retire a connection (`SendRequest::retire_handle`, a `Retire` that holds no reference to it): once no stream is open and no handle is left, a retired connection closes its transport without a GOAWAY frame, and streams open when it was retired go on to their end; a connection not retired still closes with a GOAWAY (`NO_ERROR`, RFC 9113 section 6.8) | none | fork: `tests/h2-tests/tests/viper_retire_quiet.rs`; Viper: `viper-net::retire a_retired_idle_h2_connection_closes_without_a_goaway` | MIT (Viper's own change) | candidate; never offered without the owner's approval |
 
 ## h2-stream-priority
 
@@ -141,6 +142,21 @@ Without the option nothing else changes. Below the limit the handle takes
 every request at once, and the frames are those `h2-stream-priority`
 wrote.
 
+## retire-quiet
+
+http2 closes a client connection left with no stream and no `SendRequest`
+by sending a GOAWAY (`NO_ERROR`) and then closing its transport. A client
+that retires its pooled connections at once, as a browser does when its
+certificate verifier changes, closes them with no GOAWAY: its connection
+just ends. With the patch, `SendRequest::retire_handle` gives a `Retire`, a
+handle that holds a weak reference to the connection's shared state and so
+never keeps the connection open. `Retire::retire` marks the connection
+retired and wakes its task. Streams open at that moment go on to their end;
+once none is left and no handle remains, the connection moves straight to
+closing (its transport flushed and shut down) instead of queueing a GOAWAY.
+A connection that was not retired closes as before, with its GOAWAY. A
+`Retire` of a connection that is gone does nothing.
+
 ## Rebase procedure
 
 1. A new http2 release gets a new branch, `viper/http2-<version>`, from
@@ -168,3 +184,4 @@ wrote.
 | --- | --- | --- |
 | WREQ-FORK-4 | the last commit of this range | the branch, the base and the patch `h2-stream-priority` |
 | HTTP2-LAZY-STREAM-IDS-1 | the last commit of this range | the patch `h2-open-at-slot` |
+| NET-CERT-VERIFIER-FLUSH-1 | the last commit of this range | the patch `retire-quiet` |

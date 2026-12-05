@@ -254,6 +254,16 @@ where
         // If we poll() and realize that there are no streams or references
         // then we can close the connection by transitioning to GOAWAY
         if !self.inner.streams.has_streams_or_other_references() {
+            // VIPER-PATCH(retire-quiet): a retired connection closes its
+            // transport without a GOAWAY, as a browser closes a connection
+            // its pool retired; any other keeps its GOAWAY (RFC 9113
+            // section 6.8).
+            if self.inner.streams.is_retired() {
+                if matches!(self.inner.state, State::Open) {
+                    self.inner.state = State::Closing(Reason::NO_ERROR, Initiator::Library);
+                }
+                return;
+            }
             self.inner.as_dyn().go_away_now(Reason::NO_ERROR);
         }
     }

@@ -370,10 +370,35 @@ pub(crate) struct Peer;
 
 // ===== impl SendRequest =====
 
+// VIPER-PATCH(retire-quiet): a client retires a connection it no longer
+// pools, as a browser does when its certificate verifier changes.
+/// Retires the connection it was taken from ([`SendRequest::retire_handle`]):
+/// once no stream is open and no [`SendRequest`] is left, the connection
+/// closes its transport without a GOAWAY frame. It holds no reference to the
+/// connection, so it never keeps one open.
+#[derive(Clone, Debug)]
+pub struct Retire(proto::RetireHandle);
+
+impl Retire {
+    /// Marks the connection retired. Streams open now go on to their end;
+    /// nothing changes once the connection is gone. Without it, a
+    /// connection left with no stream and no handle closes with a GOAWAY
+    /// (`NO_ERROR`), as before.
+    pub fn retire(&self) {
+        self.0.retire();
+    }
+}
+
 impl<B> SendRequest<B>
 where
     B: Buf,
 {
+    // VIPER-PATCH(retire-quiet): the connection's `Retire`.
+    /// A handle that retires this connection ([`Retire`]).
+    pub fn retire_handle(&self) -> Retire {
+        Retire(self.inner.retire_handle())
+    }
+
     /// Returns `Ready` when the connection can initialize a new HTTP/2
     /// stream.
     ///
