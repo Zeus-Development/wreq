@@ -27,8 +27,14 @@ type Seen = oneshot::Receiver<Option<::http2::Reason>>;
 /// when the client sends another request first, whether one had come
 /// before it (that request is answered 200).
 async fn serve(io: DuplexStream, seen: oneshot::Sender<Option<::http2::Reason>>) {
-    let mut conn = ::http2::server::handshake(io).await.expect("server handshake");
-    let (request, mut respond) = conn.accept().await.expect("a CONNECT").expect("its headers");
+    let mut conn = ::http2::server::handshake(io)
+        .await
+        .expect("server handshake");
+    let (request, mut respond) = conn
+        .accept()
+        .await
+        .expect("a CONNECT")
+        .expect("its headers");
     assert_eq!(request.method(), Method::CONNECT);
     let refused = Response::builder()
         .status(StatusCode::PROXY_AUTHENTICATION_REQUIRED)
@@ -60,9 +66,18 @@ type Ended = oneshot::Receiver<Result<(), Option<::http2::Reason>>>;
 
 /// A server that answers a `CONNECT` with a 407 that ends the stream, then
 /// reports how the client's half of it ends: `END_STREAM` or a reset.
-async fn serve_ending(io: DuplexStream, ended: oneshot::Sender<Result<(), Option<::http2::Reason>>>) {
-    let mut conn = ::http2::server::handshake(io).await.expect("server handshake");
-    let (request, mut respond) = conn.accept().await.expect("a CONNECT").expect("its headers");
+async fn serve_ending(
+    io: DuplexStream,
+    ended: oneshot::Sender<Result<(), Option<::http2::Reason>>>,
+) {
+    let mut conn = ::http2::server::handshake(io)
+        .await
+        .expect("server handshake");
+    let (request, mut respond) = conn
+        .accept()
+        .await
+        .expect("a CONNECT")
+        .expect("its headers");
     assert_eq!(request.method(), Method::CONNECT);
     let refused = Response::builder()
         .status(StatusCode::PROXY_AUTHENTICATION_REQUIRED)
@@ -111,16 +126,24 @@ async fn handshake(client_io: DuplexStream) -> http2::SendRequest<Empty<Bytes>> 
 }
 
 fn connect() -> Request<Empty<Bytes>> {
-    let request = Request::builder().method(Method::CONNECT).uri("origin.test:443");
+    let request = Request::builder()
+        .method(Method::CONNECT)
+        .uri("origin.test:443");
     request.body(Empty::new()).expect("a CONNECT")
 }
 
 #[tokio::test]
 async fn h2_a_refused_connects_stream_is_reset_with_cancel_when_cancelled() {
     let (mut client, seen) = client().await;
-    let response = client.try_send_request(connect()).await.expect("a response");
+    let response = client
+        .try_send_request(connect())
+        .await
+        .expect("a response");
     assert_eq!(response.status(), StatusCode::PROXY_AUTHENTICATION_REQUIRED);
-    let refused = response.extensions().get::<RefusedConnect>().expect("the stream");
+    let refused = response
+        .extensions()
+        .get::<RefusedConnect>()
+        .expect("the stream");
     let twice = refused.clone();
     refused.cancel();
     twice.cancel();
@@ -132,10 +155,15 @@ async fn h2_a_refused_connects_stream_is_reset_with_cancel_when_cancelled() {
 #[tokio::test]
 async fn h2_a_refused_connects_stream_kept_uncancelled_is_not_reset() {
     let (mut client, seen) = client().await;
-    let response = client.try_send_request(connect()).await.expect("a response");
+    let response = client
+        .try_send_request(connect())
+        .await
+        .expect("a response");
     assert_eq!(response.status(), StatusCode::PROXY_AUTHENTICATION_REQUIRED);
     assert!(response.extensions().get::<RefusedConnect>().is_some());
-    let get = Request::get("http://origin.test/").body(Empty::new()).expect("a GET");
+    let get = Request::get("http://origin.test/")
+        .body(Empty::new())
+        .expect("a GET");
     let ok = client.try_send_request(get).await.expect("a response");
     assert_eq!(ok.status(), StatusCode::OK);
     assert!(ok.extensions().get::<RefusedConnect>().is_none());
@@ -149,9 +177,16 @@ async fn h2_a_refused_connects_stream_kept_uncancelled_is_not_reset() {
 #[tokio::test]
 async fn h2_a_refused_connects_stream_ended_closes_with_end_stream_not_a_reset() {
     let (mut client, ended) = ending_client().await;
-    let response = client.try_send_request(connect()).await.expect("a response");
+    let response = client
+        .try_send_request(connect())
+        .await
+        .expect("a response");
     assert_eq!(response.status(), StatusCode::PROXY_AUTHENTICATION_REQUIRED);
-    let refused = response.extensions().get::<RefusedConnect>().cloned().expect("the stream");
+    let refused = response
+        .extensions()
+        .get::<RefusedConnect>()
+        .cloned()
+        .expect("the stream");
     refused.end();
     refused.cancel();
     drop((response, refused));
@@ -163,7 +198,10 @@ async fn h2_a_refused_connects_stream_ended_closes_with_end_stream_not_a_reset()
 #[tokio::test]
 async fn h2_a_refused_connects_stream_dropped_is_reset_with_cancel() {
     let (mut client, ended) = ending_client().await;
-    let response = client.try_send_request(connect()).await.expect("a response");
+    let response = client
+        .try_send_request(connect())
+        .await
+        .expect("a response");
     assert_eq!(response.status(), StatusCode::PROXY_AUTHENTICATION_REQUIRED);
     drop(response);
     let reset = ended.await.expect("a report");
