@@ -21,6 +21,8 @@ use wreq_proto::{
     // VIPER-PATCH(connect-head-fields): sorts the `CONNECT` stream's fields.
     // VIPER-PATCH(h2-connect-order): as the stream is written.
     ext::on_preserve_header,
+    // VIPER-PATCH(h2-preconnect-407-reset): a refused `CONNECT`'s stream.
+    ext::RefusedConnect,
     // VIPER-PATCH(h2-proxy-profile): the client's options.
     http2::Http2Options,
     rt::Executor as _,
@@ -103,6 +105,9 @@ pub(crate) async fn open<S, T>(
         Option<&OrigHeaderMap>,
         Option<&ConnectAuth>,
     ),
+    // VIPER-PATCH(h2-preconnect-407-reset): whether no request is bound to
+    // the tunnel.
+    preconnect: bool,
     mut connector: HttpsConnector<S>,
     dst: &Uri,
 ) -> Result<Opened<MaybeHttpsStream<T>>, ProxyFailure>
@@ -130,28 +135,51 @@ where
             if stream.ssl().selected_alpn_protocol() != Some(b"h2".as_slice()) {
                 return Ok(Opened::Http1(MaybeHttpsStream::Https(stream)));
             }
-            // VIPER-PATCH(h2-proxy-addresses): the TCP socket's, below TLS.
-            let info = http_info(stream.get_ref());
-            // VIPER-PATCH(proxy-guard-slot): closed with the connection.
-            let addresses = info
-                .as_ref()
-                .map(|info| (info.local_addr, info.remote_addr));
-            let closer = SlotCloser::new(addresses);
-            let slot = closer.slot();
-            // VIPER-PATCH(h2-proxy-profile): with the client's options.
-            let io = TlsConn { stream };
-            let sender = handshake(io, shared.options.clone(), closer).await?;
-            let mut list = shared.open.lock().unwrap_or_else(PoisonError::into_inner);
-            list.push((proxy.clone(), sender.clone(), info.clone(), slot.clone()));
-            (sender, info, slot)
+            // VIPER-PATCH(h2-proxy-coalesce): a connection to the proxy made
+            // beside another that has since opened its session is dropped
+            // before its preface, unused, and the tunnel is a stream of that
+            // session.
+            match find(shared, proxy) {
+                Some(found) => found,
+                None => session(shared, proxy, stream).await?,
+            }
         }
     };
     // VIPER-PATCH(proxy-guard-slot): the stream's failure with the slot.
-    let streamed = stream(sender, proxy, (authority, fields, order, auth)).await;
+    // VIPER-PATCH(h2-preconnect-407-reset): and whether it is a preconnect.
+    let head = (authority, fields, order, auth);
+    let streamed = stream(sender, proxy, head, preconnect).await;
     let upgraded =
         streamed.map_err(|error| ProxyFailure::from(error).with_slot(Some(slot.clone())))?;
     // VIPER-PATCH(h2-proxy-addresses): with the socket's addresses.
     Ok(Opened::Stream(H2Tunnel(Mutex::new(upgraded), info, slot)))
+}
+
+// VIPER-PATCH(h2-proxy-coalesce): the session opened on `stream`, the TLS
+// connection to `proxy` that selected `h2`, kept in `shared` for the
+// proxy's later tunnels; moved here from `open` unchanged.
+async fn session<T>(
+    shared: &Shared,
+    proxy: &Intercept,
+    stream: tokio_btls::SslStream<T>,
+) -> Result<(SendRequest<Empty<Bytes>>, Option<HttpInfo>, GuardSlot), TunnelError>
+where
+    T: AsyncRead + AsyncWrite + Connection + Unpin + fmt::Debug + Sync + Send + 'static,
+{
+    // VIPER-PATCH(h2-proxy-addresses): the TCP socket's, below TLS.
+    let info = http_info(stream.get_ref());
+    // VIPER-PATCH(proxy-guard-slot): closed with the connection.
+    let addresses = info
+        .as_ref()
+        .map(|info| (info.local_addr, info.remote_addr));
+    let closer = SlotCloser::new(addresses);
+    let slot = closer.slot();
+    // VIPER-PATCH(h2-proxy-profile): with the client's options.
+    let io = TlsConn { stream };
+    let sender = handshake(io, shared.options.clone(), closer).await?;
+    let mut list = shared.open.lock().unwrap_or_else(PoisonError::into_inner);
+    list.push((proxy.clone(), sender.clone(), info.clone(), slot.clone()));
+    Ok((sender, info, slot))
 }
 
 // VIPER-PATCH(proxy-guard-slot): the `CONNECT` stream to `authority` on
@@ -166,6 +194,9 @@ async fn stream(
         Option<&OrigHeaderMap>,
         Option<&ConnectAuth>,
     ),
+    // VIPER-PATCH(h2-preconnect-407-reset): whether no request is bound to
+    // the tunnel.
+    preconnect: bool,
 ) -> Result<Upgraded, TunnelError> {
     let mut request = Request::builder().method(Method::CONNECT).uri(authority);
     if let Some(auth) = proxy.basic_auth() {
@@ -201,6 +232,13 @@ async fn stream(
         StatusCode::OK => {}
         // VIPER-PATCH(connect-challenge-fields): with the 407's fields.
         StatusCode::PROXY_AUTHENTICATION_REQUIRED => {
+            // VIPER-PATCH(h2-preconnect-407-reset): a preconnect's stream has
+            // no request to answer the challenge, so it is reset with
+            // `CANCEL` at once; a request's stays as it was, for its caller.
+            let refused = response.extensions().get::<RefusedConnect>();
+            if let Some(refused) = refused.filter(|_| preconnect) {
+                refused.cancel();
+            }
             let fields = Box::new(response.headers().clone());
             return Err(TunnelError::ProxyAuthRequired(fields));
         }

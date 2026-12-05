@@ -93,6 +93,8 @@ entry takes `wreq-proto` from the branch `viper/wreq-proto-0.2.6`.
 | `h2-closed-idle` | a new HTTP/2 connection made while the pool's idle entry of its key is one its peer closed (a FIN or a GOAWAY, RFC 9113 section 6.8) joins the pool: the closed entries leave first, and only an open idle HTTP/2 connection keeps a second one out, so a connection opened ahead (`pool-preconnect`) after a peer's close serves the next request instead of closing unused | none | fork: `tests/viper_h2_closed_idle.rs`; Viper: `viper-net::preconnect_top_up a_peer_closed_h2_connection_leaves_the_pool_so_the_top_up_serves_the_page` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `idle-prefer-used` | an HTTP/1.1 request checks out the idle connection of its key that has carried a request, the most recently idled of those, before one that has carried none (a connection opened ahead, `pool-preconnect`), so a navigation's later requests reuse its warm connection and leave the one opened ahead idle, as Chrome 158's socket pool reuses a used socket first (Viper's NET-FIRST-NAV-SECOND-CONNECTION-1 measure); with none used idle, the one opened ahead serves | none | fork: `tests/viper_idle_prefer_used.rs`; Viper: `viper-net::preconnect_top_up a_first_navigation_s_next_request_takes_the_page_s_connection_and_leaves_the_top_up_idle` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `h2-connect-order` | an HTTP/2 `CONNECT` stream's fields are sorted by the request's order (`connect-head-fields`) as wreq-proto writes the stream, after it strips the fields HTTP/2 forbids (RFC 9113 section 8.2.2), as an origin request's are, so an order naming a stripped field (`Proxy-Connection`) holds for the rest, `Proxy-Authorization` after `User-Agent` as a browser writes it (Viper's NET-H2-CONNECT-ORDER-1 measure) | none | fork: `tests/viper_h2_proxy.rs`; Viper: `viper-net::proxy_h2_order an_http2_connect_writes_proxy_authorization_where_the_plan_places_it` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
+| `h2-proxy-coalesce` | a TLS connection to an HTTPS proxy that selected `h2` and completes once another tunnel has opened an HTTP/2 session to that proxy is dropped before its preface, unused, and its `CONNECT` goes as a new stream of that session, so a proxy's tunnels share one session even when they dial at the same moment (RFC 9113 section 9.1) | none | fork: `tests/viper_h2_proxy_preconnect.rs`; Viper: `viper-net::proxy_h2 two_preconnects_through_an_http2_proxy_share_its_one_session` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
+| `h2-preconnect-407-reset` | a connection opened ahead of its requests (`pool-preconnect`) whose HTTP/2 `CONNECT` stream is answered 407 resets that stream with `CANCEL` at once (wreq-proto's `h2-connect-refused-stream`), as no request is bound to it to answer the challenge; a request's 407 stream stays unreset, for its caller's retry | none | fork: `tests/viper_h2_proxy_preconnect.rs`; Viper: `viper-net::proxy_h2 a_preconnects_407_stream_is_reset_and_the_navigations_is_not` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 
 ## typed-proxy-errors
 
@@ -160,7 +162,9 @@ handshake with wreq-proto's default settings, the connection driven on the
 runtime's executor. Each tunnel is a `CONNECT` stream on it, carrying the
 proxy's credentials and headers; the destination's TLS runs inside the
 stream. A closed connection is dropped at the next lookup; two tunnels
-opened at the same moment may each open one. When the proxy selected
+opened at the same moment may each open one (since `h2-proxy-coalesce`,
+only when both finish their TLS handshakes before either's session is
+open). When the proxy selected
 another protocol or none, the HTTP/1.1 `CONNECT` runs on the connection
 just made (`TunnelConnector::tunnel_over`, `src/conn/proxy/tunnel.rs`).
 Failures are `ProxyFailure`s with the HTTP/1.1 tunnel's kinds: the
@@ -669,6 +673,38 @@ last field into the removed one's place, so with a browser's order (`Host`,
 `on_preserve_header` extension, which its client applies after the strip,
 as for a request to an origin. An HTTP/1.1 `CONNECT` is unchanged.
 
+## h2-proxy-coalesce
+
+The HTTP/2 tunnel (`h2-proxy-connect`, `src/conn/proxy/h2.rs`) looked for
+an open session to the proxy only before connecting, so two tunnels that
+dialed the proxy at the same moment, such as a page's connections opened
+ahead of its requests, each finished their TLS handshake and opened a
+session of their own. With the patch a tunnel looks again once its TLS
+connection has selected `h2`: when a session to the proxy has opened
+since, the new connection is dropped before its preface, having sent
+nothing past its handshake, and the tunnel's `CONNECT` is a new stream of
+that session. The session's opening moved to `session`, unchanged. Two
+connections whose handshakes both end before either's session opens
+still each open one.
+
+## h2-preconnect-407-reset
+
+A connection opened ahead of its requests (`pool-preconnect`) has no
+request to answer a proxy's challenge, but its HTTP/2 `CONNECT` stream
+answered 407 stayed open: wreq-proto dropped the stream's send half and
+the tunnel only read the answer's head. With the patch,
+`ConnectionDescriptor` carries whether the connection is such a
+preconnect (`with_preconnect`, set by `HttpClient::preconnect`, outside
+the pool key, as `connect-407-retry`'s kept connection is), the connector
+hands it to the tunnel, and a preconnect's stream answered 407 is reset
+with `CANCEL` at once through the response's `RefusedConnect`
+(wreq-proto's `h2-connect-refused-stream`). A request's 407 stream is
+unchanged, unreset. The workspace builds wreq-proto, and the http2 it
+needs, from Viper's branches (`viper/wreq-proto-0.2.6`,
+`viper/http2-0.5.20`) through the root `Cargo.toml`'s
+`[patch.crates-io]`; a Viper build takes both from its own entries at the
+same revs.
+
 ## Rebase procedure
 
 1. A new wreq release gets a new branch, `viper/wreq-<version>`, from the
@@ -710,3 +746,4 @@ as for a request to an origin. An HTTP/1.1 `CONNECT` is unchanged.
 | NET-H2-POOL-PEER-CLOSED-1 | the last commit of this range | the patch `h2-closed-idle` |
 | NET-FIRST-NAV-SECOND-CONNECTION-1 | the last commit of this range | the patch `idle-prefer-used` |
 | NET-H2-CONNECT-ORDER-1 | the last commit of this range | the patch `h2-connect-order` |
+| NET-H2-PROXY-PRECONNECT-1 | the last commit of this range | the patches `h2-proxy-coalesce` and `h2-preconnect-407-reset` |
