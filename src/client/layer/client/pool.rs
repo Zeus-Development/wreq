@@ -161,7 +161,9 @@ impl<T, K: Key> Pool<T, K> {
     pub(crate) fn retire_signal(&self) -> Option<Arc<Notify>> {
         self.inner.as_ref().map(|inner| inner.lock().retired.clone())
     }
+}
 
+impl<T: Poolable, K: Key> Pool<T, K> {
     // VIPER-PATCH(pool-retire): a client retires its pooled connections
     // at once, as a browser does when its certificate verifier changes:
     // the idle ones are dropped (an HTTP/1.1 socket closes; an HTTP/2
@@ -186,9 +188,7 @@ impl<T, K: Key> Pool<T, K> {
         inner.retired.notify_waiters();
         dropped
     }
-}
 
-impl<T: Poolable, K: Key> Pool<T, K> {
     /// Returns a `Checkout` which is a future that resolves if an idle
     /// connection becomes available.
     pub fn checkout(&self, key: K) -> Checkout<T, K> {
