@@ -100,6 +100,7 @@ entry takes `wreq-proto` from the branch `viper/wreq-proto-0.2.6`.
 | `h2-proxy-partition` | an HTTP/2 session to an HTTPS proxy (`h2-proxy-connect`) is kept for the request group (the client's partition) of the tunnel that opened it, so a tunnel of another group, a request's or a preconnect's, opens its own TLS connection and session to that proxy rather than a stream of the first group's, so two partitions never share one connection to a proxy (Viper's NET-PROXY-TLS-RESUME-1 measure) | none | fork: `tests/viper_h2_proxy_preconnect.rs`; Viper: `viper-net::proxy_h2 two_partitions_fetches_open_two_http2_connections_to_the_proxy` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `pool-retire` | a client may retire its pooled connections at once (`Client::retire_pooled`), as a browser does when its certificate verifier changes: idle connections are dropped, each open HTTP/2 connection (to an origin or a proxy) is retired so it closes without a GOAWAY once its streams end (wreq-proto's `h2-retire`, http2's `retire-quiet`), a connection checked out at the retire carries its request to its end and is not pooled again (a pool generation), and a connect in progress is dropped and made again once; TLS session stores are kept | none | fork: `tests/viper_pool_retire.rs`; Viper: `viper-net::retire a_retired_sessions_idle_connection_closes_and_its_in_flight_request_completes` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `preconnect-tunnel-gate` | **reverted, never pinned by Viper (Viper #6010 closed as measured).** A connector layer's gate (`Unnameable::set_gate`), asked before a preconnect's socket and its first committing byte, added at `714d3312` and `5a9fa384` and reverted in the next commit: the late tunnel opens it targeted were a test proxy's log order, not the wire's | none | none (its fork tests left with it) | Apache-2.0 (Viper's own change) | reverted; never offered |
+| `h2-ip-pool` | a connector layer may give an attempt up with `Coalesced(PoolKey)`, naming the open HTTP/2 connection of another key that can carry the request (the same peer address, a certificate covering the request's host, RFC 9113 section 9.1.1), and the request, or preconnect, goes on that connection; with none open there it connects, `Unnameable::coalescing` then false; `Conn::peer_certificate` gives a layer the certificate a connection's peer presented, so a client pools HTTP/2 sessions by address as a browser does (Viper's NET-H2-IP-POOLING-1 measure) | none | fork: `tests/viper_h2_ip_pool.rs`; Viper: `viper-net::h2_ip_pool a_script_from_another_name_on_the_pages_address_goes_on_its_h2_connection` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 
 ## typed-proxy-errors
 
@@ -809,6 +810,29 @@ commit restores this branch's source and tests to
 remains to inherit. A later need for the gate re-applies it with its own
 measure.
 
+## h2-ip-pool
+
+A client kept each HTTP/2 connection for the one key (origin, group,
+route) it was made for, so a request to another name on the same address,
+whose certificate the connection's peer presented also covers, opened a
+connection of its own, where RFC 9113 section 9.1.1 lets the open one
+carry it. wreq resolves names inside its connector, so only a connector
+layer (beside the session's resolver) sees the addresses a request's name
+resolves to before it connects. With the patch, a layer may give an
+attempt up with `wreq::Coalesced(PoolKey)` (`src/conn.rs`), naming the key
+of an open HTTP/2 connection it found able to carry the request;
+`Error::coalesced` reads it, and the race and a new-connection request
+(`Client::preconnect`'s) take `HttpClient::coalesced`
+(`src/client/layer/client.rs`): `connect-superseded`'s `Pool::superseded`
+checkout of that key, an open idle connection or the HTTP/2 one being
+made, kept only when it is HTTP/2. With none, `connection_for` starts the
+request again with `ConnectionDescriptor::with_uncoalesced`
+(`src/conn/descriptor.rs`, outside the key), which a layer reads as
+`Unnameable::coalescing` false, so the request connects and never loops.
+`Conn::peer_certificate` gives the DER certificate a connection's peer
+presented on its handshake, a resumed session's included, so a layer can
+check the names it covers. Without the error nothing changes.
+
 ## Rebase procedure
 
 1. A new wreq release gets a new branch, `viper/wreq-<version>`, from the
@@ -857,3 +881,4 @@ measure.
 | NET-H2-PROXY-PARTITION-1 | the last commit of this range | the patch `h2-proxy-partition` |
 | NET-CERT-VERIFIER-FLUSH-1 | the last commit of this range | the patch `pool-retire`, and the workspace's wreq-proto and http2 at their branches' `h2-retire` and `retire-quiet` |
 | NET-PRECONNECT-TOPUP-RACE-1 | none pinned | the patch `preconnect-tunnel-gate` at `714d3312` and `5a9fa384`, then its revert: never pinned by Viper (#6010 closed as measured); Viper stays at NET-CERT-VERIFIER-FLUSH-1's pin |
+| NET-H2-IP-POOLING-1 | the last commit of this range | the patch `h2-ip-pool` |

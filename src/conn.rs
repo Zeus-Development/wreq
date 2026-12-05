@@ -194,6 +194,13 @@ impl Unnameable {
     }
 }
 
+// VIPER-PATCH(h2-ip-pool): the pool's own key, to check a connection out.
+impl PoolKey {
+    pub(crate) fn id(&self) -> descriptor::ConnectionId {
+        self.0.clone()
+    }
+}
+
 /// A connector layer's error for an attempt it gave up because another
 /// attempt with the same [`PoolKey`] negotiated HTTP/2: the request then
 /// takes that connection from the pool rather than failing.
@@ -207,6 +214,43 @@ impl std::fmt::Display for Superseded {
 }
 
 impl std::error::Error for Superseded {}
+
+// VIPER-PATCH(h2-ip-pool): a connector layer that finds an open HTTP/2
+// connection of another key able to carry the request (the same peer
+// address, a certificate covering the request's host, RFC 9113 section
+// 9.1.1) gives the attempt up for it, as a browser pools HTTP/2 sessions by
+// IP address.
+/// A connector layer's error for an attempt it gave up because the open
+/// HTTP/2 connection of another [`PoolKey`] may carry its request: the
+/// request is sent on that connection. With none open there, it connects
+/// again, the layer told so ([`Unnameable::coalescing`]).
+#[derive(Debug)]
+pub struct Coalesced(pub PoolKey);
+
+impl std::fmt::Display for Coalesced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an open HTTP/2 connection of another key carries the request")
+    }
+}
+
+impl std::error::Error for Coalesced {}
+
+impl Unnameable {
+    /// Whether the layer may give this attempt up with [`Coalesced`]:
+    /// false once a request's attempt was given up so and found no open
+    /// connection of that key, so it connects.
+    pub fn coalescing(&self) -> bool {
+        !self.0.uncoalesced()
+    }
+}
+
+impl Conn {
+    /// The DER certificate the peer presented on the connection's TLS
+    /// handshake (or the resumed session's), if it is a TLS connection.
+    pub fn peer_certificate(&self) -> Option<bytes::Bytes> {
+        self.stream.tls_info()?.peer_certificate().map(bytes::Bytes::copy_from_slice)
+    }
+}
 
 pin_project! {
     /// A wrapper around `SslStream` that adapts it for use as a generic async connection.

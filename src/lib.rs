@@ -336,6 +336,8 @@ pub use self::conn::proxy::slot::GuardSlot;
 pub use self::conn::{Conn, Unnameable};
 // VIPER-PATCH(connect-superseded): a layer's pool key and its give-up error.
 pub use self::conn::{PoolKey, Superseded};
+// VIPER-PATCH(h2-ip-pool): a layer's answer sending a request on another key's connection.
+pub use self::conn::Coalesced;
 pub use self::{
     client::{
         Client, ClientBuilder,
