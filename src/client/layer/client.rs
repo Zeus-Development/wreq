@@ -104,6 +104,9 @@ enum ErrorKind {
 enum ClientConnectError {
     Normal(Error),
     CheckoutIsClosed(pool::Error),
+    // VIPER-PATCH(h2-ip-pool): no open HTTP/2 connection of the key a
+    // connector layer coalesced the attempt into.
+    Uncoalesced,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -451,10 +454,16 @@ where
         &self,
         descriptor: ConnectionDescriptor,
     ) -> Result<pool::Pooled<PoolClient<B>, ConnectionId>, Error> {
+        let mut descriptor = descriptor;
         loop {
             match self.one_connection_for(descriptor.clone()).await {
                 Ok(pooled) => return Ok(pooled),
                 Err(ClientConnectError::Normal(err)) => return Err(err),
+                // VIPER-PATCH(h2-ip-pool): connect, never coalesced again.
+                Err(ClientConnectError::Uncoalesced) => {
+                    descriptor = descriptor.with_uncoalesced();
+                    continue;
+                }
                 Err(ClientConnectError::CheckoutIsClosed(reason)) => {
                     if !self.config.retry_canceled_requests {
                         return Err(Error::new(ErrorKind::Connect, reason));
@@ -493,6 +502,8 @@ where
             match self.connect_to(descriptor.clone()).await {
                 // VIPER-PATCH(connect-superseded): the connection that won.
                 Err(err) if err.is_superseded() => return self.superseded(descriptor.id()).await,
+                // VIPER-PATCH(h2-ip-pool): the other key's connection.
+                Err(err) if err.coalesced().is_some() => return self.coalesced(&err).await,
                 Err(err) if err.is_canceled() => {}
                 connected => return connected.map_err(ClientConnectError::Normal),
             }
@@ -569,6 +580,12 @@ where
                 drop(checkout);
                 self.superseded(id).await
             }
+            // VIPER-PATCH(h2-ip-pool): a coalesced attempt's request goes on
+            // the open HTTP/2 connection of the key its layer named.
+            Either::Right((Err(err), checkout)) if err.coalesced().is_some() => {
+                drop(checkout);
+                self.coalesced(&err).await
+            }
             Either::Right((Err(err), checkout)) => {
                 if err.is_canceled() {
                     checkout.await.map_err(move |err| {
@@ -595,6 +612,24 @@ where
         match self.pool.superseded(id) {
             Some(checkout) => checkout.await.map_err(closed),
             None => Err(closed(pool::Error::CheckoutNoLongerWanted)),
+        }
+    }
+
+    // VIPER-PATCH(h2-ip-pool): the open HTTP/2 connection of the key a
+    // connector layer named, or a fresh start that connects. The pool's
+    // `superseded` checkout takes an open idle connection of that key, or
+    // waits for the one being made; one that is not HTTP/2 goes back.
+    async fn coalesced(
+        &self,
+        err: &Error,
+    ) -> Result<pool::Pooled<PoolClient<B>, ConnectionId>, ClientConnectError> {
+        let checkout = err.coalesced().and_then(|key| self.pool.superseded(key.id()));
+        match checkout {
+            Some(checkout) => match checkout.await {
+                Ok(pooled) if pooled.is_http2() => Ok(pooled),
+                _ => Err(ClientConnectError::Uncoalesced),
+            },
+            None => Err(ClientConnectError::Uncoalesced),
         }
     }
 
@@ -1239,6 +1274,12 @@ impl Error {
     // VIPER-PATCH(connect-superseded): a connector layer's [`Superseded`].
     fn is_superseded(&self) -> bool {
         self.is_canceled() && self.source.as_ref().is_some_and(|e| e.is::<crate::Superseded>())
+    }
+
+    // VIPER-PATCH(h2-ip-pool): the key of a connector layer's [`Coalesced`].
+    fn coalesced(&self) -> Option<&crate::PoolKey> {
+        let source = self.source.as_ref()?;
+        source.downcast_ref::<crate::Coalesced>().map(|c| &c.0)
     }
 
     #[inline]
