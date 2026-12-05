@@ -402,6 +402,46 @@ async fn a_requests_connect_order_holds_and_keys_its_tunnel() {
     }
 }
 
+// VIPER-PATCH(h2-connect-order): an order naming a field HTTP/2 strips
+// (`Proxy-Connection`) holds for the rest, `Proxy-Authorization` included,
+// as a browser writes its `CONNECT` (without the connection's fields on
+// HTTP/2). Sorted before the strip, the credentials
+// took the stripped field's place, ahead of `user-agent`.
+#[tokio::test]
+async fn an_order_naming_a_stripped_field_holds_for_the_credentials() {
+    let http2 = (H2_AND_HTTP1, BOTH, &["user-agent", "proxy-authorization"][..]);
+    let http1 = (
+        HTTP1_ONLY,
+        &[AlpnProtocol::HTTP1][..],
+        &["Host", "Proxy-Connection", "User-Agent", "Proxy-Authorization"][..],
+    );
+    for (select, alpn, written) in [http2, http1] {
+        let origin = origin().await;
+        let proxy = proxy(select, None).await;
+        let url = proxy.url.replacen("https://", "https://user:pass@", 1);
+        let config = wreq::Proxy::all(&url).unwrap().alpn_protocols(alpn);
+        let client = Client::builder()
+            .proxy(config)
+            .tls_cert_verification(false)
+            .build()
+            .unwrap();
+        let mut fields = http::HeaderMap::new();
+        fields.insert("proxy-connection", http::HeaderValue::from_static("keep-alive"));
+        fields.insert("user-agent", http::HeaderValue::from_static("Agent/1"));
+        let mut order = wreq::header::OrigHeaderMap::new();
+        for name in ["Host", "Proxy-Connection", "User-Agent", "Proxy-Authorization"] {
+            order.insert(name);
+        }
+        let request = client.get(format!("https://127.0.0.1:{origin}/"));
+        let request = request.connect_headers(fields).connect_order(order);
+        let body = request.send().await.unwrap().text().await.unwrap();
+        assert_eq!(body, origin.to_string());
+        assert_eq!(*proxy.names.lock().unwrap(), [written]);
+        let basic = "Basic dXNlcjpwYXNz";
+        assert_eq!(*proxy.connects.lock().unwrap(), [Some(basic.to_owned())]);
+    }
+}
+
 // VIPER-PATCH(preconnect-connect-fields): a tunnel opened ahead with a
 // request's `CONNECT` fields and order is keyed as that request's, so the
 // request takes it (one `CONNECT` in all), over HTTP/2 and HTTP/1.1; a

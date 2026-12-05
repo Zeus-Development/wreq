@@ -92,6 +92,7 @@ entry takes `wreq-proto` from the branch `viper/wreq-proto-0.2.6`.
 | `connect-auth-hook` | a request's hook (`RequestBuilder::connect_auth`) gives its tunnel's `Proxy-Authorization` each time a `CONNECT` is written for it, over HTTP/1.1 on a new or kept connection or as an HTTP/2 stream, in the place the head's order gives the field and in place of any other; it is outside the pool key and never asked for a pooled tunnel, so a client spends a Digest nonce count only on a `CONNECT` it sends (RFC 7616 section 3.4) while its tunnels stay pooled by proxy | `adr:net-proxy-digest-tunnel-replay` | fork: `tests/viper_connect_retry.rs`, `tests/viper_h2_proxy.rs`; Viper: `viper-net::proxy_auth each_new_tunnel_connection_sends_the_next_nonce_count_up_front` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `h2-closed-idle` | a new HTTP/2 connection made while the pool's idle entry of its key is one its peer closed (a FIN or a GOAWAY, RFC 9113 section 6.8) joins the pool: the closed entries leave first, and only an open idle HTTP/2 connection keeps a second one out, so a connection opened ahead (`pool-preconnect`) after a peer's close serves the next request instead of closing unused | none | fork: `tests/viper_h2_closed_idle.rs`; Viper: `viper-net::preconnect_top_up a_peer_closed_h2_connection_leaves_the_pool_so_the_top_up_serves_the_page` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `idle-prefer-used` | an HTTP/1.1 request checks out the idle connection of its key that has carried a request, the most recently idled of those, before one that has carried none (a connection opened ahead, `pool-preconnect`), so a navigation's later requests reuse its warm connection and leave the one opened ahead idle, as Chrome 158's socket pool reuses a used socket first (Viper's NET-FIRST-NAV-SECOND-CONNECTION-1 measure); with none used idle, the one opened ahead serves | none | fork: `tests/viper_idle_prefer_used.rs`; Viper: `viper-net::preconnect_top_up a_first_navigation_s_next_request_takes_the_page_s_connection_and_leaves_the_top_up_idle` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
+| `h2-connect-order` | an HTTP/2 `CONNECT` stream's fields are sorted by the request's order (`connect-head-fields`) as wreq-proto writes the stream, after it strips the fields HTTP/2 forbids (RFC 9113 section 8.2.2), as an origin request's are, so an order naming a stripped field (`Proxy-Connection`) holds for the rest, `Proxy-Authorization` after `User-Agent` as a browser writes it (Viper's NET-H2-CONNECT-ORDER-1 measure) | none | fork: `tests/viper_h2_proxy.rs`; Viper: `viper-net::proxy_h2_order an_http2_connect_writes_proxy_authorization_where_the_plan_places_it` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 
 ## typed-proxy-errors
 
@@ -655,6 +656,19 @@ the most recently idled one. A connection handed to a waiting checkout is
 marked by the request it serves. HTTP/2 connections, one per key, are
 unchanged in effect.
 
+## h2-connect-order
+
+The HTTP/2 tunnel (`h2-proxy-connect`, `src/conn/proxy/h2.rs`) sorted a
+`CONNECT` stream's fields by the request's order (`connect-head-fields`)
+before sending it, and wreq-proto's HTTP/2 client then stripped the fields
+HTTP/2 forbids (`strip_connection_headers`). `HeaderMap::remove` swaps the
+last field into the removed one's place, so with a browser's order (`Host`,
+`Proxy-Connection`, `User-Agent`, `Proxy-Authorization`) the stripped
+`Proxy-Connection`'s place took `Proxy-Authorization`, written ahead of
+`User-Agent`. With the patch the order rides the request as wreq-proto's
+`on_preserve_header` extension, which its client applies after the strip,
+as for a request to an origin. An HTTP/1.1 `CONNECT` is unchanged.
+
 ## Rebase procedure
 
 1. A new wreq release gets a new branch, `viper/wreq-<version>`, from the
@@ -695,3 +709,4 @@ unchanged in effect.
 | BORINGSSL-SIGALGS-1 | the last commit of this range | the patch `grease-sigalgs` |
 | NET-H2-POOL-PEER-CLOSED-1 | the last commit of this range | the patch `h2-closed-idle` |
 | NET-FIRST-NAV-SECOND-CONNECTION-1 | the last commit of this range | the patch `idle-prefer-used` |
+| NET-H2-CONNECT-ORDER-1 | the last commit of this range | the patch `h2-connect-order` |

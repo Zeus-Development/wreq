@@ -19,7 +19,8 @@ use tower::{BoxError, Service};
 use wreq_proto::{
     conn::http2::{Builder, SendRequest},
     // VIPER-PATCH(connect-head-fields): sorts the `CONNECT` stream's fields.
-    ext::OnPreserveHeaderCallback,
+    // VIPER-PATCH(h2-connect-order): as the stream is written.
+    ext::on_preserve_header,
     // VIPER-PATCH(h2-proxy-profile): the client's options.
     http2::Http2Options,
     rt::Executor as _,
@@ -184,8 +185,13 @@ async fn stream(
         request.headers_mut().insert(PROXY_AUTHORIZATION, value);
     }
     // VIPER-PATCH(connect-head-fields): in the request's order.
+    // VIPER-PATCH(h2-connect-order): sorted by wreq-proto as it writes the
+    // stream, after it strips the fields HTTP/2 forbids (RFC 9113 section
+    // 8.2.2), as an origin request's are. Sorted before, a stripped
+    // `Proxy-Connection`'s place took the last field (`HeaderMap::remove`
+    // swaps it in), so `Proxy-Authorization` went ahead of `User-Agent`.
     if let Some(order) = order {
-        order.call(request.headers_mut());
+        on_preserve_header(&mut request, order.clone());
     }
     let response = sender
         .try_send_request(request)
