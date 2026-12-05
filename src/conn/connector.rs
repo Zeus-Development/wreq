@@ -540,7 +540,10 @@ impl TransportConnector {
                                 &proxy,
                                 // VIPER-PATCH(connect-head-fields): with the order.
                                 // VIPER-PATCH(connect-auth-hook): and the hook.
+                                // VIPER-PATCH(h2-request-407-end): and
+                                // whether a request is bound to it.
                                 (alpn, fields.as_ref(), order.as_ref(), auth),
+                                descriptor.preconnect(),
                                 connector.clone(),
                                 &uri,
                             );

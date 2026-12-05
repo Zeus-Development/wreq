@@ -18,6 +18,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tower::{BoxError, Service};
 use wreq_proto::{
     conn::http2::{Builder, SendRequest},
+    // VIPER-PATCH(h2-request-407-end): a refused `CONNECT`'s stream.
+    ext::RefusedConnect,
     // VIPER-PATCH(connect-head-fields): sorts the `CONNECT` stream's fields.
     // VIPER-PATCH(h2-connect-order): as the stream is written.
     ext::on_preserve_header,
@@ -103,6 +105,9 @@ pub(crate) async fn open<S, T>(
         Option<&OrigHeaderMap>,
         Option<&ConnectAuth>,
     ),
+    // VIPER-PATCH(h2-request-407-end): whether no request is bound to
+    // the tunnel.
+    preconnect: bool,
     mut connector: HttpsConnector<S>,
     dst: &Uri,
 ) -> Result<Opened<MaybeHttpsStream<T>>, ProxyFailure>
@@ -141,7 +146,9 @@ where
         }
     };
     // VIPER-PATCH(proxy-guard-slot): the stream's failure with the slot.
-    let streamed = stream(sender, proxy, (authority, fields, order, auth)).await;
+    // VIPER-PATCH(h2-request-407-end): and whether it is a preconnect.
+    let head = (authority, fields, order, auth);
+    let streamed = stream(sender, proxy, head, preconnect).await;
     let upgraded =
         streamed.map_err(|error| ProxyFailure::from(error).with_slot(Some(slot.clone())))?;
     // VIPER-PATCH(h2-proxy-addresses): with the socket's addresses.
@@ -187,6 +194,9 @@ async fn stream(
         Option<&OrigHeaderMap>,
         Option<&ConnectAuth>,
     ),
+    // VIPER-PATCH(h2-request-407-end): whether no request is bound to
+    // the tunnel.
+    preconnect: bool,
 ) -> Result<Upgraded, TunnelError> {
     let mut request = Request::builder().method(Method::CONNECT).uri(authority);
     if let Some(auth) = proxy.basic_auth() {
@@ -222,6 +232,18 @@ async fn stream(
         StatusCode::OK => {}
         // VIPER-PATCH(connect-challenge-fields): with the 407's fields.
         StatusCode::PROXY_AUTHENTICATION_REQUIRED => {
+            // VIPER-PATCH(h2-request-407-end): a request's stream is ended
+            // with `END_STREAM` at once, its own half closed with no reset,
+            // as its retry with credentials goes on a new stream; a
+            // preconnect's has no request to answer the challenge, so it is
+            // reset with `CANCEL`, as before.
+            if let Some(refused) = response.extensions().get::<RefusedConnect>() {
+                if preconnect {
+                    refused.cancel();
+                } else {
+                    refused.end();
+                }
+            }
             let fields = Box::new(response.headers().clone());
             return Err(TunnelError::ProxyAuthRequired(fields));
         }
