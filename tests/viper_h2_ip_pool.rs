@@ -119,7 +119,10 @@ where
         let seen = self.1.clone();
         let host = target.uri().host().unwrap_or_default().to_owned();
         let coalescing = target.coalescing();
-        seen.attempts.lock().unwrap().push((host.clone(), coalescing));
+        seen.attempts
+            .lock()
+            .unwrap()
+            .push((host.clone(), coalescing));
         let first = seen.first.lock().unwrap().clone();
         if let Some(first) = first.filter(|_| coalescing && host == "b.test") {
             return Box::pin(async move { Err(Coalesced(first).into()) });
@@ -159,7 +162,10 @@ async fn a_coalesced_request_goes_on_the_other_keys_connection() {
     let (addr, accepted, _close) = server().await;
     let pooling = Pooling::default();
     let client = client(&pooling, addr);
-    assert_eq!(answered(&client, &format!("http://{addr}/")).await, "0 127.0.0.1");
+    assert_eq!(
+        answered(&client, &format!("http://{addr}/")).await,
+        "0 127.0.0.1"
+    );
     let b = format!("http://b.test:{}/", addr.port());
     assert_eq!(answered(&client, &b).await, "0 b.test");
     assert_eq!(answered(&client, &b).await, "0 b.test", "again");
@@ -173,7 +179,10 @@ async fn with_that_connection_closed_the_request_connects() {
     let (addr, accepted, close) = server().await;
     let pooling = Pooling::default();
     let client = client(&pooling, addr);
-    assert_eq!(answered(&client, &format!("http://{addr}/")).await, "0 127.0.0.1");
+    assert_eq!(
+        answered(&client, &format!("http://{addr}/")).await,
+        "0 127.0.0.1"
+    );
     close.send(()).unwrap();
     let wait = tokio::time::timeout(Duration::from_secs(10), pooling.dropped.notified());
     wait.await.expect("the client drops the closed connection");
@@ -195,7 +204,10 @@ async fn a_coalesced_preconnect_opens_nothing() {
     let (addr, accepted, _close) = server().await;
     let pooling = Pooling::default();
     let client = client(&pooling, addr);
-    assert_eq!(answered(&client, &format!("http://{addr}/")).await, "0 127.0.0.1");
+    assert_eq!(
+        answered(&client, &format!("http://{addr}/")).await,
+        "0 127.0.0.1"
+    );
     let uri: http::Uri = format!("http://b.test:{}/", addr.port()).parse().unwrap();
     let opened = client.preconnect(uri, 1, None).await;
     assert!(opened.iter().all(Result::is_ok), "{opened:?}");
@@ -255,7 +267,10 @@ async fn a_layer_reads_the_peer_certificate() {
         .connector_layer(pooling.clone())
         .build()
         .unwrap();
-    tls.get(format!("https://127.0.0.1:{port}/")).send().await.unwrap();
+    tls.get(format!("https://127.0.0.1:{port}/"))
+        .send()
+        .await
+        .unwrap();
     let (addr, _, _close) = server().await;
     let plain = client(&pooling, addr);
     answered(&plain, &format!("http://{addr}/")).await;
