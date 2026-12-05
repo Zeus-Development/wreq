@@ -50,7 +50,7 @@ async fn serve(io: DuplexStream, seen: oneshot::Sender<Option<::http2::Reason>>)
                 Poll::Ready(reason) => reason.ok(),
                 Poll::Pending => None,
             };
-            drop(seen.send(reason));
+            let _ = seen.send(reason);
             let (_, mut respond) = next.expect("a GET").expect("its headers");
             let ok = Response::builder().status(StatusCode::OK).body(()).expect("a 200");
             respond.send_response(ok, true).expect("200 sent");
@@ -93,7 +93,7 @@ async fn serve_ending(
                 Some(Ok(_)) => {}
             }
         };
-        drop(ended.send(end));
+        let _ = ended.send(end);
     });
     // Drive the connection until the client closes it.
     while conn.accept().await.is_some() {}
