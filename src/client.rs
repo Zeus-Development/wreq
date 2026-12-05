@@ -235,6 +235,8 @@ struct Config {
     tls_min_version: Option<TlsVersion>,
     tls_max_version: Option<TlsVersion>,
     tls_session_cache: Option<Arc<dyn TlsSessionCache>>,
+    // VIPER-PATCH(proxy-session-resume): the proxies' session store.
+    tls_proxy_session_cache: Option<Arc<dyn TlsSessionCache>>,
     tls_options: Option<TlsOptions>,
     http1_options: Option<Http1Options>,
     http2_options: Option<Http2Options>,
@@ -328,6 +330,8 @@ impl Client {
                 tls_min_version: None,
                 tls_max_version: None,
                 tls_session_cache: None,
+                // VIPER-PATCH(proxy-session-resume): none, so no proxy resumes.
+                tls_proxy_session_cache: None,
                 tls_options: None,
                 timer: Timer::default(),
                 executor: Executor::default(),
@@ -628,6 +632,8 @@ impl ClientBuilder {
                     // VIPER-PATCH(verify-hook): run after each handshake.
                     .verify_hook(config.tls_verify_hook)
                     .session_store(config.tls_session_cache)
+                    // VIPER-PATCH(proxy-session-resume): the proxies' own.
+                    .proxy_session_store(config.tls_proxy_session_cache)
                 })
                 .with_http(|http| {
                     http.enforce_http(false);
@@ -1641,6 +1647,22 @@ impl ClientBuilder {
     #[inline]
     pub fn tls_session_cache<S: IntoTlsSessionCache>(mut self, store: S) -> ClientBuilder {
         self.config.tls_session_cache = Some(store.into_shared());
+        self
+    }
+
+    // VIPER-PATCH(proxy-session-resume): the proxies' own store.
+    /// Sets the TLS session cache of the connections to HTTPS proxies, kept
+    /// apart from the origins' ([`ClientBuilder::tls_session_cache`]).
+    ///
+    /// A connection to an HTTPS proxy then offers a session of the same
+    /// proxy kept from an earlier connection in the request's group (a
+    /// request's own group, `RequestBuilder::group`), each session taken
+    /// once, and keeps the sessions the proxy sends it. It takes effect
+    /// only with [`TlsOptions`]'s `pre_shared_key` on. Unset, the default,
+    /// no connection to a proxy offers a session.
+    #[inline]
+    pub fn tls_proxy_session_cache<S: IntoTlsSessionCache>(mut self, store: S) -> ClientBuilder {
+        self.config.tls_proxy_session_cache = Some(store.into_shared());
         self
     }
 

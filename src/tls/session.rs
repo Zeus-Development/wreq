@@ -71,6 +71,14 @@ struct Inner {
     per_host_sessions: HashMap<Key, LruCache<TlsSession, ()>>,
 }
 
+// VIPER-PATCH(proxy-session-resume): a proxy's key is made in the connector.
+impl Key {
+    #[inline]
+    pub(crate) fn new(id: ConnectionId) -> Self {
+        Key(id)
+    }
+}
+
 // ===== impl TlsSession =====
 
 impl TlsSession {

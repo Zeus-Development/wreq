@@ -85,6 +85,13 @@ fn key_index() -> Result<Index<Ssl, Key>, ErrorStack> {
     IDX.clone()
 }
 
+// VIPER-PATCH(proxy-session-resume): the key of a proxy's connection, whose
+// new sessions go to the proxy's store.
+fn proxy_key_index() -> Result<Index<Ssl, Key>, ErrorStack> {
+    static IDX: LazyLock<Result<Index<Ssl, Key>, ErrorStack>> = LazyLock::new(Ssl::new_ex_index);
+    IDX.clone()
+}
+
 /// Settings for [`TlsConnector`]
 #[derive(Clone)]
 pub struct HandshakeSettings {
@@ -120,6 +127,8 @@ pub struct TlsConnectorBuilder {
     cert_verification: bool,
     keylog: Option<KeyLog>,
     session_cache: Arc<dyn TlsSessionCache>,
+    // VIPER-PATCH(proxy-session-resume): the proxies' own store, if any.
+    proxy_session_cache: Option<Arc<dyn TlsSessionCache>>,
     // VIPER-PATCH(verify-hook): the caller's certificate check.
     verify_hook: Option<crate::tls::verify::CertVerifyHookRef>,
 }
@@ -134,6 +143,10 @@ pub struct TlsConnector {
     verify_hook: Option<crate::tls::verify::CertVerifyHookRef>,
     // VIPER-PATCH(proxy-alpn): the encoded list offered to a proxy.
     proxy_alpn: Option<bytes::Bytes>,
+    // VIPER-PATCH(proxy-session-resume): the proxies' store, and the key of
+    // the proxy this connector is called for.
+    proxy_cache: Option<Arc<dyn TlsSessionCache>>,
+    proxy_session: Option<Key>,
 }
 
 // ===== impl HttpsConnector =====
@@ -164,6 +177,13 @@ where
         self.tls.proxy_alpn = Some(AlpnProtocol::encode_sequence(protocols));
         self
     }
+
+    // VIPER-PATCH(proxy-session-resume): the key of the proxy's sessions,
+    // used when this connector is called with the proxy's URI.
+    pub(crate) fn proxy_session(&mut self, key: Key) -> &mut Self {
+        self.tls.proxy_session = Some(key);
+        self
+    }
 }
 
 // ===== impl TlsConnector =====
@@ -182,6 +202,8 @@ impl TlsConnector {
             cert_verification: true,
             keylog: None,
             session_cache: Arc::new(LruTlsSessionCache::new(8)),
+            // VIPER-PATCH(proxy-session-resume): none, so no proxy resumes.
+            proxy_session_cache: None,
             // VIPER-PATCH(verify-hook): none by default.
             verify_hook: None,
         }
@@ -196,6 +218,19 @@ impl TlsConnector {
         self.hello_options(&mut cfg)?;
         if let Some(protocols) = &self.proxy_alpn {
             cfg.set_alpn_protos(protocols)?;
+        }
+        // VIPER-PATCH(proxy-session-resume): a session of the proxy's own
+        // store, taken once (RFC 8446 appendix C.4), and the key its new
+        // sessions are kept under.
+        if let (Some(cache), Some(key)) = (&self.proxy_cache, &self.proxy_session) {
+            if let Some(session) = cache.pop(key) {
+                #[allow(unsafe_code)]
+                unsafe { cfg.set_session(&session.0) }?;
+                if self.settings.no_ticket {
+                    cfg.set_options(SslOptions::NO_TICKET);
+                }
+            }
+            cfg.set_ex_data(proxy_key_index()?, key.clone());
         }
         let host = uri.host().ok_or("URI missing host")?;
         let host = Self::normalize_host(host);
@@ -406,6 +441,15 @@ impl TlsConnectorBuilder {
         self
     }
 
+    // VIPER-PATCH(proxy-session-resume): the store of the sessions to HTTPS
+    // proxies, apart from the origins'; none, the default, resumes none.
+    /// Sets the TLS session store of the connections to HTTPS proxies.
+    #[inline]
+    pub fn proxy_session_store(mut self, store: Option<Arc<dyn TlsSessionCache>>) -> Self {
+        self.proxy_session_cache = store;
+        self
+    }
+
     /// Build the `TlsConnector` with the provided configuration.
     pub fn build<'a, T>(&self, opts: T) -> crate::Result<TlsConnector>
     where
@@ -557,8 +601,15 @@ impl TlsConnectorBuilder {
             connector.set_session_cache_mode(SslSessionCacheMode::CLIENT);
             connector.set_new_session_callback({
                 let cache = session_cache.clone();
+                // VIPER-PATCH(proxy-session-resume): a proxy's session goes
+                // to the proxies' store.
+                let proxies = self.proxy_session_cache.clone();
                 move |ssl, session| {
-                    if let Ok(Some(key)) = key_index().map(|idx| ssl.ex_data(idx)) {
+                    if let (Some(proxies), Ok(Some(key))) =
+                        (&proxies, proxy_key_index().map(|idx| ssl.ex_data(idx)))
+                    {
+                        proxies.put(key.clone(), TlsSession(session));
+                    } else if let Ok(Some(key)) = key_index().map(|idx| ssl.ex_data(idx)) {
                         cache.put(key.clone(), TlsSession(session));
                     }
                 }
@@ -566,6 +617,11 @@ impl TlsConnectorBuilder {
 
             session_cache
         });
+        // VIPER-PATCH(proxy-session-resume): only with the switch on.
+        let proxy_cache = opts
+            .pre_shared_key
+            .then(|| self.proxy_session_cache.clone())
+            .flatten();
 
         Ok(TlsConnector {
             ssl: connector.build(),
@@ -575,6 +631,9 @@ impl TlsConnectorBuilder {
             verify_hook: self.verify_hook.clone(),
             // VIPER-PATCH(proxy-alpn): set per call by the connector.
             proxy_alpn: None,
+            // VIPER-PATCH(proxy-session-resume): the key set per call.
+            proxy_cache,
+            proxy_session: None,
         })
     }
 }

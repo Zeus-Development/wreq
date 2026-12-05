@@ -485,6 +485,9 @@ impl TransportConnector {
 
                     // Build an HTTPS connector.
                     let mut connector = self.build_https_connector(is_https, &descriptor)?;
+                    // VIPER-PATCH(proxy-session-resume): the proxy's sessions
+                    // in the request's group, for its TLS connection.
+                    connector.proxy_session(descriptor.proxy_session(&proxy_uri));
 
                     // VIPER-PATCH(h2-proxy-connect): an HTTPS proxy given an
                     // ALPN list may tunnel over HTTP/2.

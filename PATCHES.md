@@ -96,6 +96,7 @@ entry takes `wreq-proto` from the branch `viper/wreq-proto-0.2.6`.
 | `tls-session-facts` | a response's `TlsInfo` (`ClientBuilder::tls_info`) also names what its connection's handshake settled, `TlsInfo::session` (`SessionFacts`): the protocol version, the cipher suite, the key exchange's group and the server's signature scheme as their wire codes (RFC 8446 sections 4.2.1 and 4.2.3, IANA's TLS registries) and whether Encrypted Client Hello was accepted, so a client can report a response's security details | `cdp:security-state` | fork: `tests/viper_tls_session_facts.rs`; Viper: `viper-net::tls_facts a_verified_response_carries_its_chain_and_its_head_the_same_facts` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `h2-proxy-coalesce` | a TLS connection to an HTTPS proxy that selected `h2` and completes once another tunnel has opened an HTTP/2 session to that proxy is dropped before its preface, unused, and its `CONNECT` goes as a new stream of that session, so a proxy's tunnels share one session even when they dial at the same moment (RFC 9113 section 9.1) | none | fork: `tests/viper_h2_proxy_preconnect.rs`; Viper: `viper-net::proxy_h2 two_preconnects_through_an_http2_proxy_share_its_one_session` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `h2-request-407-end` | a request's HTTP/2 `CONNECT` stream that a proxy answers 407 is ended at once with an empty `DATA` frame carrying `END_STREAM` (wreq-proto's `h2-connect-refused-stream`), so a stream the proxy already ended closes with no reset while the request's retry with credentials goes on a new stream; a connection opened ahead of its requests (`pool-preconnect`) has its 407 stream reset with `CANCEL`, as no request is bound to it (RFC 9113 sections 5.1, 7 and 8.5; Viper's NET-H2-PROXY-407-STREAM-KEPT-1 measure) | none | fork: `tests/viper_h2_proxy_preconnect.rs`; Viper: `viper-net::proxy_h2 a_preconnects_407_stream_is_cancelled_and_a_requests_is_ended` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
+| `proxy-session-resume` | a connection to an HTTPS proxy offers a TLS session (RFC 8446 section 4.2.11) the proxy gave an earlier connection of the same request group (the client's partition), from a store of the proxies' own (`ClientBuilder::tls_proxy_session_cache`), apart from the origins', each session taken once (RFC 8446 appendix C.4), with `TlsOptions`' `pre_shared_key` on; unset, no proxy connection offers one, as before, so a client resumes its proxy's session as Chrome 158 does (Viper's NET-PROXY-TLS-RESUME-1 measure) | none | fork: `tests/viper_proxy_session.rs`; Viper: `viper-net::proxy_resume a_later_proxy_connection_of_its_partition_resumes_the_proxys_session` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 
 ## typed-proxy-errors
 
@@ -721,6 +722,29 @@ http2 it needs, from Viper's branches (`viper/wreq-proto-0.2.6`,
 `viper/http2-0.5.20`) through the root `Cargo.toml`'s `[patch.crates-io]`;
 a Viper build takes both from its own entries at the same revs.
 
+## proxy-session-resume
+
+`TlsConnector::setup_ssl`, which makes the SSL object of the TLS connection
+to an HTTPS proxy, set no session (`proxy-hello-options` kept the origin's
+session store to origins), so every connection to a proxy was a full
+handshake. With the patch, a client may give a store of the proxies' own
+(`ClientBuilder::tls_proxy_session_cache`, carried to the connector as
+`TlsConnectorBuilder::proxy_session_store`), apart from the origins' store,
+which a caller may watch for its origins' handshakes. Before the connector
+dials a proxy for a tunnel, it is given the proxy's key
+(`HttpsConnector::proxy_session`, as `proxy-alpn` gives the ALPN list): the
+proxy's URI in the request's own group (`ConnectionDescriptor::proxy_session`,
+the group before the destination's URI, version and tunnel fields are added),
+so a session resumes for any destination through that proxy in that group
+only. `setup_ssl` takes a session of that key from the store, once (wreq's
+LRU store drops a TLS 1.3 session it hands out), sets it with
+`NO_TICKET` when `psk_skip_session_ticket` is set as an origin's is, and tags
+the SSL object with the key under its own ex-data index; the new-session
+callback puts a session of a tagged connection in the proxies' store, any
+other in the origins' as before. The store is used only with
+`TlsOptions`' `pre_shared_key` on, which also installs that callback.
+Without a store, the default, no connection to a proxy offers a session.
+
 ## Rebase procedure
 
 1. A new wreq release gets a new branch, `viper/wreq-<version>`, from the
@@ -765,3 +789,4 @@ a Viper build takes both from its own entries at the same revs.
 | CDP-SECURITY-DETAILS-1 | the last commit of this range | the patch `tls-session-facts` |
 | NET-H2-PROXY-PRECONNECT-1 | the last commit of this range | the patch `h2-proxy-coalesce` |
 | NET-H2-PROXY-407-STREAM-KEPT-1 | the last commit of this range | the patch `h2-request-407-end` |
+| NET-PROXY-TLS-RESUME-1 | the last commit of this range | the patch `proxy-session-resume` |

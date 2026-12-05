@@ -19,6 +19,8 @@ use crate::{
     proxy::Matcher,
     tls::TlsOptions,
 };
+// VIPER-PATCH(proxy-session-resume): a proxy's session key.
+use crate::tls::session::Key;
 // VIPER-PATCH(connect-head-fields): the `CONNECT` head's order.
 use crate::header::OrigHeaderMap;
 // VIPER-PATCH(connect-407-retry): a connection kept after a 407.
@@ -55,6 +57,9 @@ pub(crate) struct ConnectionDescriptor {
     // VIPER-PATCH(h2-request-407-end): whether no request is bound to
     // the connection (`Client::preconnect`), not part of the key.
     preconnect: bool,
+    // VIPER-PATCH(proxy-session-resume): the request's own group (its
+    // partition), before the connection's destination is added.
+    partition: Group,
     connection_id: ConnectionId,
 }
 
@@ -106,6 +111,7 @@ impl ConnectionDescriptor {
         // VIPER-PATCH(request-connect-fields): part of the key.
         connect_fields: Option<ConnectFields>,
     ) -> ConnectionDescriptor {
+        let partition = group.clone(); // VIPER-PATCH(proxy-session-resume)
         let connection_id = {
             group
                 .uri(uri.clone())
@@ -126,6 +132,7 @@ impl ConnectionDescriptor {
             proxy_connection: None, // VIPER-PATCH(connect-407-retry)
             connect_auth: None,     // VIPER-PATCH(connect-auth-hook)
             preconnect: false,      // VIPER-PATCH(h2-request-407-end)
+            partition,              // VIPER-PATCH(proxy-session-resume)
             connection_id,
         }
     }
@@ -149,6 +156,16 @@ impl ConnectionDescriptor {
     pub(crate) fn with_preconnect(mut self) -> Self {
         self.preconnect = true;
         self
+    }
+
+    // VIPER-PATCH(proxy-session-resume): the key of the TLS sessions of
+    // the HTTPS proxy at `proxy`, kept apart from the origins': the proxy
+    // and the request's group, so a session to a proxy resumes only in the
+    // group (the partition) it was made in, whatever the destination.
+    pub(crate) fn proxy_session(&self, proxy: &Uri) -> Key {
+        let mut group = self.partition.clone();
+        group.uri(proxy.clone());
+        Key::new(ConnectionId(Arc::new((group, AtomicU64::new(u64::MIN)))))
     }
 
     // VIPER-PATCH(h2-request-407-end): whether it is one.
