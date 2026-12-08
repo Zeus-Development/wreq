@@ -10,6 +10,7 @@ pub(crate) use self::connection::{Config, Connection};
 pub use self::error::{Error, Initiator};
 pub(crate) use self::peer::{Dyn as DynPeer, Peer};
 pub(crate) use self::ping_pong::UserPings;
+// VIPER-PATCH(retire-quiet): with the handle that retires a connection.
 pub(crate) use self::streams::{DynStreams, OpaqueStreamRef, RetireHandle, StreamRef, Streams};
 pub(crate) use self::streams::{Open, PollReset, Prioritized};
 
