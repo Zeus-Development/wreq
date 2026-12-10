@@ -90,6 +90,18 @@ Fork tests: RFC 5869 test cases A.1 to A.3 (SHA-256) and A.4 (SHA-1); an
 output of exactly 255 hash lengths, and one byte more, an error, for SHA-1,
 -256 and -512; an empty output.
 
+## Checks
+
+On Rust 1.99.0 (2026-12-10): the fork tests of both patches pass (14 tests),
+and their doctests; `cargo fmt --check` passes on the patches' files; `cargo
+clippy --all-targets -- -D warnings` passes but for one published warning,
+an unused import in `src/hash.rs`'s tests, which the patches leave alone.
+`cargo test` runs 185 of the crate's unit tests green; the published tests
+that verify a certificate chain against the crate's `test/` certificates
+fail, at the base as at the head, since those certificates expired on
+2026-08-12 (`ssl::test::cert_verify`, `ssl::test::custom_verify`, the
+`connector_*` tests and `x509::tests::*test_verify_cert`).
+
 ## Rebase procedure
 
 1. A new btls release gets a new branch, `viper/btls-<version>`, whose root
