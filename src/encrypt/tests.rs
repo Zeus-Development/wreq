@@ -78,7 +78,11 @@ fn digests() -> [MessageDigest; 4] {
     ]
 }
 
-fn encrypter(key: &PKey<Private>, md: MessageDigest, label: Option<&[u8]>) -> Encrypter<'_> {
+fn encrypter<'a>(
+    key: &'a PKey<Private>,
+    md: MessageDigest,
+    label: Option<&[u8]>,
+) -> Encrypter<'a> {
     let mut encrypter = Encrypter::new(key).unwrap();
     encrypter.set_rsa_padding(Padding::PKCS1_OAEP).unwrap();
     encrypter.set_rsa_oaep_md(md).unwrap();
@@ -89,7 +93,11 @@ fn encrypter(key: &PKey<Private>, md: MessageDigest, label: Option<&[u8]>) -> En
     encrypter
 }
 
-fn decrypter(key: &PKey<Private>, md: MessageDigest, label: Option<&[u8]>) -> Decrypter<'_> {
+fn decrypter<'a>(
+    key: &'a PKey<Private>,
+    md: MessageDigest,
+    label: Option<&[u8]>,
+) -> Decrypter<'a> {
     let mut decrypter = Decrypter::new(key).unwrap();
     decrypter.set_rsa_padding(Padding::PKCS1_OAEP).unwrap();
     decrypter.set_rsa_oaep_md(md).unwrap();
@@ -133,7 +141,10 @@ fn a_sha256_oaep_ciphertext_with_a_label_decrypts_to_its_known_answer() {
     let key = PKey::private_key_from_pkcs8(&unhex(KEY_PKCS8)).unwrap();
     let label = unhex(LABEL);
     let decrypter = decrypter(&key, MessageDigest::sha256(), Some(&label));
-    assert_eq!(decrypt(&decrypter, &unhex(CIPHERTEXT)).unwrap(), unhex(MESSAGE));
+    assert_eq!(
+        decrypt(&decrypter, &unhex(CIPHERTEXT)).unwrap(),
+        unhex(MESSAGE)
+    );
 }
 
 #[test]

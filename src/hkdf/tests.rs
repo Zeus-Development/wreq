@@ -26,7 +26,9 @@ fn rfc5869_a1_sha256() {
     );
     assert_eq!(
         out,
-        unhex("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")
+        unhex(
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+        )
     );
 }
 
@@ -57,7 +59,9 @@ fn rfc5869_a3_sha256_empty_salt_and_info() {
     let out = derive(MessageDigest::sha256(), 42, &[0x0b; 22], b"", b"");
     assert_eq!(
         out,
-        unhex("8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8")
+        unhex(
+            "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"
+        )
     );
 }
 
@@ -73,15 +77,24 @@ fn rfc5869_a4_sha1() {
     );
     assert_eq!(
         out,
-        unhex("085a01ea1b10f36933068b56efa5ad81a4f14b822f5b091568a9cdd4f155fda2c22e422478d305f3f896")
+        unhex(
+            "085a01ea1b10f36933068b56efa5ad81a4f14b822f5b091568a9cdd4f155fda2c22e422478d305f3f896"
+        )
     );
 }
 
 #[test]
 fn an_output_of_255_hash_lengths_is_derived_and_a_longer_one_is_an_error() {
-    for digest in [MessageDigest::sha1(), MessageDigest::sha256(), MessageDigest::sha512()] {
+    for digest in [
+        MessageDigest::sha1(),
+        MessageDigest::sha256(),
+        MessageDigest::sha512(),
+    ] {
         let longest = 255 * digest.size();
-        assert_eq!(derive(digest, longest, b"secret", b"salt", b"info").len(), longest);
+        assert_eq!(
+            derive(digest, longest, b"secret", b"salt", b"info").len(),
+            longest
+        );
         let mut out = vec![7; longest + 1];
         assert!(hkdf(digest, &mut out, b"secret", b"salt", b"info").is_err());
         assert!(out.iter().all(|&b| b == 7));
