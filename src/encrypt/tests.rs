@@ -6,7 +6,8 @@ use crate::hash::MessageDigest;
 use crate::pkey::{PKey, Private};
 use crate::rsa::{Padding, Rsa};
 
-// Wycheproof, testvectors_v1/rsa_oaep_2048_sha256_mgf1sha256_test.json,
+// Wycheproof (https://github.com/C2SP/wycheproof),
+// testvectors_v1/rsa_oaep_2048_sha256_mgf1sha256_test.json,
 // tcId 9 ("EncryptionWithLabel", valid): RSA-OAEP with SHA-256 and MGF1
 // SHA-256, a 2048-bit key and a 20-byte label.
 const KEY_PKCS8: &str = "\

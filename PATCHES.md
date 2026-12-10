@@ -94,8 +94,9 @@ output of exactly 255 hash lengths, and one byte more, an error, for SHA-1,
 
 On Rust 1.99.0 (2026-12-10): the fork tests of both patches pass (14 tests),
 and their doctests; `cargo fmt --check` passes on the patches' files; `cargo
-clippy --all-targets -- -D warnings` passes but for one published warning,
-an unused import in `src/hash.rs`'s tests, which the patches leave alone.
+clippy --all-targets -- -D warnings -A unused_imports` is clean. Without
+that allowance it fails at the base and the head alike, on one published
+unused import in `src/hash.rs`'s tests, which the patches leave alone.
 `cargo test` runs 185 of the crate's unit tests green; the published tests
 that verify a certificate chain against the crate's `test/` certificates
 fail, at the base as at the head, since those certificates expired on

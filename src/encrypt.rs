@@ -64,9 +64,12 @@ struct PkeyCtx<'a> {
     _p: PhantomData<&'a ()>,
 }
 
-// SAFETY: the context is owned by this value alone; BoringSSL's RSA
-// operations read it without changing it, and its RSA key is safe to use
-// from several threads at once (as for `Signer` and `Deriver`).
+// SAFETY: only this value frees the context (which holds its own reference
+// to the key). Its initialization admits RSA keys alone, the only kind with
+// encrypt and decrypt methods; BoringSSL's `pkey_rsa_encrypt` and
+// `pkey_rsa_decrypt` (crypto/evp/p_rsa.cc) only read the context, with
+// local scratch buffers, and an RSA key is safe to use from several threads
+// at once; the setters take `&mut self` (as for `Signer` and `Deriver`).
 unsafe impl Sync for PkeyCtx<'_> {}
 // SAFETY: as above; nothing ties the context to the thread that made it.
 unsafe impl Send for PkeyCtx<'_> {}
@@ -80,9 +83,10 @@ impl Drop for PkeyCtx<'_> {
 
 impl<'a> PkeyCtx<'a> {
     fn new<T>(pkey: &'a PKeyRef<T>, init: InitFn) -> Result<Self, ErrorStack> {
-        // SAFETY: `pkey` is a live key, which the context references (and
-        // the lifetime `'a` keeps alive); the context is freed if its
-        // initialization fails, and owned by the value returned otherwise.
+        // SAFETY: `pkey` is a live key, of which the context takes its own
+        // reference (the lifetime `'a` keeps the API of rust-openssl's
+        // `Encrypter`); the context is freed if its initialization fails,
+        // and owned by the value returned otherwise.
         unsafe {
             ffi::init();
             let pctx = cvt_p(ffi::EVP_PKEY_CTX_new(pkey.as_ptr(), ptr::null_mut()))?;
@@ -173,8 +177,10 @@ impl<'a> PkeyCtx<'a> {
             return Err(ErrorStack::internal_error_str("output buffer too small"));
         }
         let mut written = to.len();
-        // SAFETY: `pctx` is a live context; `op` writes at most `written`
-        // bytes, `to`'s length, to `to`, and reads `from` within its length.
+        // SAFETY: `pctx` is a live context; `op` reads `from` within its
+        // length, and writes to `to` at most `written` bytes (encrypt) or the
+        // key's length (decrypt), and `to.len()` is at least the length
+        // `out_len` gave, the key's, as BoringSSL checks again itself.
         unsafe {
             cvt(op(
                 self.pctx,

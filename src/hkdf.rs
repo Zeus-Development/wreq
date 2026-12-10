@@ -33,7 +33,7 @@ const MAX_BLOCKS: usize = 255;
 ///
 /// An empty `salt` is HKDF's default salt. `out` may be at most 255 times
 /// the digest's output length; a longer one is an error, and `out` is left
-/// unchanged.
+/// unchanged. After any other error, `out` may be partly written.
 #[corresponds(HKDF)]
 pub fn hkdf(
     digest: MessageDigest,
