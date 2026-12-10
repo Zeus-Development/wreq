@@ -126,10 +126,14 @@ pub mod dh;
 pub mod dsa;
 pub mod ec;
 pub mod ecdsa;
+// VIPER-PATCH(rsa-oaep-params): the patch's `encrypt` module.
+pub mod encrypt;
 pub mod error;
 pub mod ex_data;
 pub mod fips;
 pub mod hash;
+// VIPER-PATCH(hkdf): the patch's `hkdf` module.
+pub mod hkdf;
 pub mod hmac;
 pub mod hpke;
 pub mod memcmp;
