@@ -78,11 +78,7 @@ fn digests() -> [MessageDigest; 4] {
     ]
 }
 
-fn encrypter<'a>(
-    key: &'a PKey<Private>,
-    md: MessageDigest,
-    label: Option<&[u8]>,
-) -> Encrypter<'a> {
+fn encrypter<'a>(key: &'a PKey<Private>, md: MessageDigest, label: Option<&[u8]>) -> Encrypter<'a> {
     let mut encrypter = Encrypter::new(key).unwrap();
     encrypter.set_rsa_padding(Padding::PKCS1_OAEP).unwrap();
     encrypter.set_rsa_oaep_md(md).unwrap();
@@ -93,11 +89,7 @@ fn encrypter<'a>(
     encrypter
 }
 
-fn decrypter<'a>(
-    key: &'a PKey<Private>,
-    md: MessageDigest,
-    label: Option<&[u8]>,
-) -> Decrypter<'a> {
+fn decrypter<'a>(key: &'a PKey<Private>, md: MessageDigest, label: Option<&[u8]>) -> Decrypter<'a> {
     let mut decrypter = Decrypter::new(key).unwrap();
     decrypter.set_rsa_padding(Padding::PKCS1_OAEP).unwrap();
     decrypter.set_rsa_oaep_md(md).unwrap();
