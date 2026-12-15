@@ -99,6 +99,7 @@ entry takes `wreq-proto` from the branch `viper/wreq-proto-0.2.6`.
 | `proxy-session-resume` | a connection to an HTTPS proxy offers a TLS session (RFC 8446 section 4.2.11) the proxy gave an earlier connection of the same request group (the client's partition), from a store of the proxies' own (`ClientBuilder::tls_proxy_session_cache`), apart from the origins', each session taken once (RFC 8446 appendix C.4), with `TlsOptions`' `pre_shared_key` on; unset, no proxy connection offers one, as before, so a client resumes its proxy's session as a browser does (Viper's NET-PROXY-TLS-RESUME-1 measure) | none | fork: `tests/viper_proxy_session.rs`; Viper: `viper-net::proxy_resume a_later_proxy_connection_of_its_partition_resumes_the_proxys_session` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `h2-proxy-partition` | an HTTP/2 session to an HTTPS proxy (`h2-proxy-connect`) is kept for the request group (the client's partition) of the tunnel that opened it, so a tunnel of another group, a request's or a preconnect's, opens its own TLS connection and session to that proxy rather than a stream of the first group's, so two partitions never share one connection to a proxy (Viper's NET-PROXY-TLS-RESUME-1 measure) | none | fork: `tests/viper_h2_proxy_preconnect.rs`; Viper: `viper-net::proxy_h2 two_partitions_fetches_open_two_http2_connections_to_the_proxy` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `pool-retire` | a client may retire its pooled connections at once (`Client::retire_pooled`), as a browser does when its certificate verifier changes: idle connections are dropped, each open HTTP/2 connection (to an origin or a proxy) is retired so it closes without a GOAWAY once its streams end (wreq-proto's `h2-retire`, http2's `retire-quiet`), a connection checked out at the retire carries its request to its end and is not pooled again (a pool generation), and a connect in progress is dropped and made again once; TLS session stores are kept | none | fork: `tests/viper_pool_retire.rs`; Viper: `viper-net::retire a_retired_sessions_idle_connection_closes_and_its_in_flight_request_completes` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
+| `preconnect-tunnel-gate` | a connector layer may set a gate on an attempt (`Unnameable::set_gate`), asked right before the connection's first byte that commits it to its destination: an HTTP proxy's `CONNECT` (after the TLS handshake with an HTTPS proxy), a `CONNECT` stream on an HTTP/2 proxy's session, a SOCKS proxy's greeting, a direct connection's TLS ClientHello; shut, the socket is dropped unwritten and the attempt is given up as with `Superseded`, taking the key's connection being made or idle, and ending canceled when there is none, never starting again, so a browser's preconnect that became needless while it connected (its destination's HTTP/2 session came up meanwhile) sends nothing, as Chrome 158's never sends a `CONNECT` after the session's request (Viper's NET-PRECONNECT-TOPUP-RACE-1 measure) | none | fork: `tests/viper_tunnel_gate.rs`; Viper: `viper-net::preconnect_top_up a_top_up_whose_dial_meets_the_asks_http2_session_sends_no_connect` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 
 ## typed-proxy-errors
 
@@ -790,6 +791,36 @@ returns how many idle connections and proxy connections it dropped. The
 workspace builds wreq-proto at its branch's `h2-retire` and http2 at its
 branch's `retire-quiet`.
 
+## preconnect-tunnel-gate
+
+A connector layer could give up an attempt only before it called wreq's
+connector or after the connector returned (`connect-superseded`): between
+the two, the connector connects to the proxy or the origin and writes its
+first bytes, an HTTP proxy's `CONNECT`, an HTTP/2 proxy's `CONNECT` stream,
+a SOCKS greeting or a TLS ClientHello, however long the connect took. So a
+browser's preconnect that its destination's new HTTP/2 session made
+needless while it connected still committed itself: Viper's measure (#6010,
+Morph #1882's arm D, 20,000 captures under load) caught 15 tunnels whose
+dial started before the session and whose `CONNECT` reached the proxy after
+the request that used the session. With the patch,
+`Unnameable::set_gate` (`src/conn.rs`) keeps a layer's check in the
+`ConnectionDescriptor` (`Gate`, `src/conn/descriptor.rs`, outside the pool
+key), and the connector asks it right before the first committing byte of
+each route: before `keep` writes an HTTP/1.1 `CONNECT`, on a new connection
+to the proxy, a kept one or one an HTTP/2 proxy did not select `h2` for
+(`src/conn/connector.rs`); before `proxy::h2::open` opens a `CONNECT` stream
+(`Opened::Gated`; a session just opened stays for later tunnels); before
+`SocksConnector` writes its greeting, so before the connect request
+(`SocksError::Gated`, `src/conn/proxy/socks.rs`); and before a direct
+connection's ClientHello (`src/tls/conn/service.rs`). An HTTP proxy's own
+TLS handshake, which names no destination, comes before the gate. Shut, the
+attempt fails with the crate's `Gated` error, its socket dropped unwritten;
+`Error::new` makes it `ErrorKind::Canceled`, and the client treats it as
+`Superseded` (`Pool::superseded`): its request or preconnect takes the
+connection of its key being made or idle. With neither, it ends with that
+error instead of starting again (`HttpClient::superseded`), since its gate
+would stop each new attempt. Without a gate nothing changes.
+
 ## Rebase procedure
 
 1. A new wreq release gets a new branch, `viper/wreq-<version>`, from the
@@ -837,3 +868,4 @@ branch's `retire-quiet`.
 | NET-PROXY-TLS-RESUME-1 | the last commit of this range | the patch `proxy-session-resume` |
 | NET-H2-PROXY-PARTITION-1 | the last commit of this range | the patch `h2-proxy-partition` |
 | NET-CERT-VERIFIER-FLUSH-1 | the last commit of this range | the patch `pool-retire`, and the workspace's wreq-proto and http2 at their branches' `h2-retire` and `retire-quiet` |
+| NET-PRECONNECT-TOPUP-RACE-1 | the last commit of this range | the patch `preconnect-tunnel-gate` |

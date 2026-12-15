@@ -60,8 +60,17 @@ pub(crate) struct ConnectionDescriptor {
     // VIPER-PATCH(proxy-session-resume): the request's own group (its
     // partition), before the connection's destination is added.
     partition: Group,
+    // VIPER-PATCH(preconnect-tunnel-gate): a connector layer's gate, asked
+    // before the connection's first committing byte; not part of the key.
+    gate: Option<Gate>,
     connection_id: ConnectionId,
 }
+
+// VIPER-PATCH(preconnect-tunnel-gate): a connector layer's check, asked
+// right before a connection's first byte that commits it to its
+// destination; `false` gives the attempt up unwritten.
+#[derive(Clone)]
+pub(crate) struct Gate(Arc<dyn Fn() -> bool + Send + Sync>);
 
 // ===== impl ConnectionId =====
 
@@ -133,6 +142,7 @@ impl ConnectionDescriptor {
             connect_auth: None,     // VIPER-PATCH(connect-auth-hook)
             preconnect: false,      // VIPER-PATCH(h2-request-407-end)
             partition,              // VIPER-PATCH(proxy-session-resume)
+            gate: None,             // VIPER-PATCH(preconnect-tunnel-gate)
             connection_id,
         }
     }
@@ -179,6 +189,24 @@ impl ConnectionDescriptor {
     #[inline]
     pub(crate) fn preconnect(&self) -> bool {
         self.preconnect
+    }
+
+    // VIPER-PATCH(preconnect-tunnel-gate): a connector layer's gate.
+    pub(crate) fn set_gate(&mut self, gate: Arc<dyn Fn() -> bool + Send + Sync>) {
+        self.gate = Some(Gate(gate));
+    }
+
+    // VIPER-PATCH(preconnect-tunnel-gate): that gate, if any.
+    #[inline]
+    pub(crate) fn gate(&self) -> Option<&Gate> {
+        self.gate.as_ref()
+    }
+
+    // VIPER-PATCH(preconnect-tunnel-gate): asked now, right before the
+    // first committing byte: shut, the attempt fails with `Gated`, and the
+    // caller drops its socket unwritten.
+    pub(crate) fn gated(&self) -> Result<(), crate::error::BoxError> {
+        Gate::ask(self.gate.as_ref())
     }
 
     // VIPER-PATCH(connect-auth-hook): that hook, if any.
@@ -251,5 +279,16 @@ impl ConnectionDescriptor {
     #[inline]
     pub(crate) fn socket_bind_options(&self) -> Option<&SocketBindOptions> {
         self.socket_bind.as_ref()
+    }
+}
+
+// VIPER-PATCH(preconnect-tunnel-gate)
+impl Gate {
+    /// `gate`, if any, asked now: `Gated` when it is shut.
+    pub(crate) fn ask(gate: Option<&Gate>) -> Result<(), crate::error::BoxError> {
+        match gate {
+            Some(gate) if !(gate.0)() => Err(Box::new(crate::conn::Gated)),
+            _ => Ok(()),
+        }
     }
 }

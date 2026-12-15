@@ -492,7 +492,8 @@ where
         if self.config.new_connection {
             match self.connect_to(descriptor.clone()).await {
                 // VIPER-PATCH(connect-superseded): the connection that won.
-                Err(err) if err.is_superseded() => return self.superseded(descriptor.id()).await,
+                // VIPER-PATCH(preconnect-tunnel-gate): or the gate's error.
+                Err(err) if err.is_superseded() => return self.superseded(descriptor.id(), err).await,
                 Err(err) if err.is_canceled() => {}
                 connected => return connected.map_err(ClientConnectError::Normal),
             }
@@ -567,7 +568,7 @@ where
             // is none or it fails.
             Either::Right((Err(err), checkout)) if err.is_superseded() => {
                 drop(checkout);
-                self.superseded(id).await
+                self.superseded(id, err).await // VIPER-PATCH(preconnect-tunnel-gate)
             }
             Either::Right((Err(err), checkout)) => {
                 if err.is_canceled() {
@@ -587,13 +588,18 @@ where
 
     // VIPER-PATCH(connect-superseded): the checkout of a request whose
     // attempt a connector layer gave up, or a fresh start.
+    // VIPER-PATCH(preconnect-tunnel-gate): a shut gate's attempt with no
+    // connection to take ends with its error, never starting again, as its
+    // gate would stop each new attempt.
     async fn superseded(
         &self,
         id: ConnectionId,
+        error: Error,
     ) -> Result<pool::Pooled<PoolClient<B>, ConnectionId>, ClientConnectError> {
         let closed = ClientConnectError::CheckoutIsClosed;
         match self.pool.superseded(id) {
             Some(checkout) => checkout.await.map_err(closed),
+            None if error.is_gated() => Err(ClientConnectError::Normal(error)),
             None => Err(closed(pool::Error::CheckoutNoLongerWanted)),
         }
     }
@@ -1181,7 +1187,8 @@ impl Error {
             kind
         };
         // VIPER-PATCH(connect-superseded): a connector layer gave it up.
-        let kind = if error.is::<crate::Superseded>() {
+        // VIPER-PATCH(preconnect-tunnel-gate): so is a shut gate's.
+        let kind = if error.is::<crate::Superseded>() || error.is::<crate::conn::Gated>() {
             ErrorKind::Canceled
         } else {
             kind
@@ -1238,8 +1245,15 @@ impl Error {
     }
 
     // VIPER-PATCH(connect-superseded): a connector layer's [`Superseded`].
+    // VIPER-PATCH(preconnect-tunnel-gate): a shut gate's too.
     fn is_superseded(&self) -> bool {
-        self.is_canceled() && self.source.as_ref().is_some_and(|e| e.is::<crate::Superseded>())
+        let given_up = |e: &BoxError| e.is::<crate::Superseded>() || e.is::<crate::conn::Gated>();
+        self.is_canceled() && self.source.as_ref().is_some_and(given_up)
+    }
+
+    // VIPER-PATCH(preconnect-tunnel-gate): a shut gate's.
+    fn is_gated(&self) -> bool {
+        self.is_canceled() && self.source.as_ref().is_some_and(|e| e.is::<crate::conn::Gated>())
     }
 
     #[inline]
