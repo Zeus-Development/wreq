@@ -151,9 +151,6 @@ where
                 return Ok(MaybeHttpsStream::Http(conn));
             }
 
-            // VIPER-PATCH(preconnect-tunnel-gate): asked before the
-            // ClientHello; shut, `conn` is dropped unwritten.
-            descriptor.gated()?;
             let ssl = tls.setup_ssl2(descriptor)?;
             // VIPER-PATCH(verify-hook): the host goes to the hook.
             perform_handshake(&tls, ssl, conn, &uri).await

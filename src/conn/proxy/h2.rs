@@ -30,8 +30,6 @@ use wreq_proto::{
 };
 
 use super::tunnel::TunnelError;
-// VIPER-PATCH(preconnect-tunnel-gate): a connector layer's gate.
-use crate::conn::descriptor::Gate;
 // VIPER-PATCH(proxy-guard-slot): the shared socket's slot, and a failure
 // after the connection is made carrying it.
 use super::{
@@ -104,9 +102,6 @@ impl Shared {
 pub(crate) enum Opened<T> {
     Stream(H2Tunnel),
     Http1(T),
-    // VIPER-PATCH(preconnect-tunnel-gate): the gate was shut, so no stream
-    // was opened.
-    Gated,
 }
 
 /// VIPER-PATCH(request-connect-fields): `fields` are the request's own
@@ -138,8 +133,6 @@ pub(crate) async fn open<S, T>(
     preconnect: bool,
     mut connector: HttpsConnector<S>,
     dst: &Uri,
-    // VIPER-PATCH(preconnect-tunnel-gate): asked before the stream.
-    gate: Option<&Gate>,
 ) -> Result<Opened<MaybeHttpsStream<T>>, ProxyFailure>
 where
     S: Service<Uri, Response = T> + Send,
@@ -177,11 +170,6 @@ where
             }
         }
     };
-    // VIPER-PATCH(preconnect-tunnel-gate): no `CONNECT` stream once the
-    // gate is shut; a session just opened stays for later tunnels.
-    if Gate::ask(gate).is_err() {
-        return Ok(Opened::Gated);
-    }
     // VIPER-PATCH(proxy-guard-slot): the stream's failure with the slot.
     // VIPER-PATCH(h2-request-407-end): and whether it is a preconnect.
     let head = (authority, fields, order, auth);

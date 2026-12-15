@@ -208,41 +208,6 @@ impl std::fmt::Display for Superseded {
 
 impl std::error::Error for Superseded {}
 
-// VIPER-PATCH(preconnect-tunnel-gate): a connector layer that knows an
-// attempt has become needless (its destination already has an HTTP/2
-// connection) stops it before it opens a socket, or before it commits a
-// byte: an HTTP proxy's `CONNECT`, an HTTP/2 proxy's `CONNECT` stream, a
-// SOCKS greeting, or a direct connection's TLS ClientHello.
-impl Unnameable {
-    /// Sets a check the connector asks when the attempt starts, before any
-    /// lookup or socket, and again right before the connection's first
-    /// byte that commits it to its destination: before a tunnel's `CONNECT`
-    /// is written to an HTTP proxy (after its TLS handshake with an HTTPS
-    /// proxy), before a `CONNECT` stream is opened on an HTTP/2 proxy
-    /// session, before a SOCKS proxy's greeting, and before a direct
-    /// connection's TLS ClientHello. When it answers `false`, the socket is
-    /// dropped unwritten and the attempt is given up as with
-    /// [`Superseded`]: its request, or preconnect, takes the connection of
-    /// its key being made or idle, and ends canceled when there is none,
-    /// rather than starting again. A second gate replaces the first.
-    pub fn set_gate(&mut self, gate: impl Fn() -> bool + Send + Sync + 'static) {
-        self.0.set_gate(std::sync::Arc::new(gate));
-    }
-}
-
-// VIPER-PATCH(preconnect-tunnel-gate): an attempt a connector layer's gate
-// stopped before its first committing byte.
-#[derive(Debug)]
-pub(crate) struct Gated;
-
-impl std::fmt::Display for Gated {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the connector layer's gate stopped the connection before its first byte")
-    }
-}
-
-impl std::error::Error for Gated {}
-
 pin_project! {
     /// A wrapper around `SslStream` that adapts it for use as a generic async connection.
     ///

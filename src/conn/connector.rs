@@ -458,18 +458,11 @@ impl TransportConnector {
                             socks.set_auth(proxy.raw_auth());
                             socks.set_version(version);
                             socks.set_dns_mode(dns_resolve);
-                            // VIPER-PATCH(preconnect-tunnel-gate): asked
-                            // before the greeting.
-                            socks.set_gate(descriptor.gate().cloned());
                             // VIPER-PATCH(typed-proxy-errors): typed.
-                            // VIPER-PATCH(preconnect-tunnel-gate): a shut
-                            // gate's stop is not a proxy failure.
-                            socks.call(uri).await.map_err(|error| match error {
-                                proxy::socks::SocksError::Gated => {
-                                    BoxError::from(crate::conn::Gated)
-                                }
-                                error => proxy::failure::ProxyFailure::from(error).into(),
-                            })?
+                            socks
+                                .call(uri)
+                                .await
+                                .map_err(proxy::failure::ProxyFailure::from)?
                         };
 
                         // Build an HTTPS connector.
@@ -548,9 +541,6 @@ impl TransportConnector {
                         // VIPER-PATCH(proxy-guard-slot): with its slot.
                         if let Some(conn) = kept {
                             let (conn, closer) = conn;
-                            // VIPER-PATCH(preconnect-tunnel-gate): before the
-                            // `CONNECT`.
-                            descriptor.gated()?;
                             keep(tunnel, (conn, Some(closer)), (&uri, &proxy, auth)).await?
                         } else if let Some(alpn) = h2_alpn {
                             let shared = &self.config.h2_proxies;
@@ -567,9 +557,6 @@ impl TransportConnector {
                                 descriptor.preconnect(),
                                 connector.clone(),
                                 &uri,
-                                // VIPER-PATCH(preconnect-tunnel-gate): asked
-                                // before the `CONNECT` stream.
-                                descriptor.gate(),
                             );
                             // VIPER-PATCH(proxy-guard-slot): a failure after the
                             // shared connection is made carries its slot.
@@ -585,14 +572,7 @@ impl TransportConnector {
                                 }
                                 // VIPER-PATCH(connect-407-retry): kept on a 407.
                                 proxy::h2::Opened::Http1(conn) => {
-                                    // VIPER-PATCH(preconnect-tunnel-gate)
-                                    descriptor.gated()?;
                                     keep(tunnel, (conn, None), (&uri, &proxy, auth)).await?
-                                }
-                                // VIPER-PATCH(preconnect-tunnel-gate): no
-                                // stream opened.
-                                proxy::h2::Opened::Gated => {
-                                    return Err(Box::new(crate::conn::Gated));
                                 }
                             }
                         } else {
@@ -606,9 +586,6 @@ impl TransportConnector {
                                 proxy::failure::ProxyFailure::from(error)
                             };
                             let conn = connecting.map_err(failed)?;
-                            // VIPER-PATCH(preconnect-tunnel-gate): before the
-                            // `CONNECT`; shut, `conn` is dropped unwritten.
-                            descriptor.gated()?;
                             keep(tunnel, (conn, None), (&uri, &proxy, auth)).await?
                         }
                     };
@@ -633,15 +610,8 @@ impl TransportConnector {
                 }
 
                 *descriptor.uri_mut() = proxy_uri;
-                let connected = self.connect_auto_proxy(descriptor, proxy).await;
-                // VIPER-PATCH(preconnect-tunnel-gate): a shut gate's stop
-                // before the proxy's ClientHello is not a proxy failure.
-                if let Err(error) = &connected
-                    && error.is::<crate::conn::Gated>()
-                {
-                    return connected;
-                }
-                connected
+                self.connect_auto_proxy(descriptor, proxy)
+                    .await
                     .map_err(ProxyConnect)
                     // VIPER-PATCH(typed-proxy-errors): typed.
                     .map_err(|error| {
@@ -730,13 +700,6 @@ impl Service<ConnectionDescriptor> for TransportConnector {
 
     #[inline]
     fn call(&mut self, descriptor: ConnectionDescriptor) -> Self::Future {
-        let this = self.clone();
-        Box::pin(async move {
-            // VIPER-PATCH(preconnect-tunnel-gate): asked first, when the
-            // attempt starts, before any lookup or socket: shut, it opens
-            // nothing.
-            descriptor.gated()?;
-            this.connect_auto(descriptor).await
-        })
+        Box::pin(self.clone().connect_auto(descriptor))
     }
 }

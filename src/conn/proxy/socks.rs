@@ -18,8 +18,6 @@ use super::{
     failure::{ProxyFailure, ProxyFailureKind},
 };
 use crate::{
-    // VIPER-PATCH(preconnect-tunnel-gate)
-    conn::descriptor::Gate,
     dns::{DnsResolver, GaiResolver, Name, resolve},
     error::BoxError,
     ext::UriExt,
@@ -34,9 +32,6 @@ pub enum SocksError {
     Utf8(std::str::Utf8Error),
     DnsFailure,
     MissingHost,
-    // VIPER-PATCH(preconnect-tunnel-gate): the gate was shut before the
-    // greeting.
-    Gated,
 }
 
 impl std::fmt::Display for SocksError {
@@ -57,8 +52,6 @@ impl std::fmt::Display for SocksError {
             }
             Self::DnsFailure => f.write_str("could not resolve to acceptable address type"),
             Self::MissingHost => f.write_str("missing destination host"),
-            // VIPER-PATCH(preconnect-tunnel-gate)
-            Self::Gated => f.write_str("stopped by the connector layer's gate"),
         }
     }
 }
@@ -71,8 +64,7 @@ impl std::error::Error for SocksError {
             Self::Socks(e) => Some(e),
             Self::Io(e) => Some(e),
             Self::Utf8(e) => Some(e),
-            // VIPER-PATCH(preconnect-tunnel-gate)
-            Self::DnsFailure | Self::MissingHost | Self::Gated => None,
+            Self::DnsFailure | Self::MissingHost => None,
         }
     }
 }
@@ -155,8 +147,6 @@ pub struct SocksConnector<C, R = GaiResolver> {
     auth: Option<(Bytes, Bytes)>,
     version: Version,
     dns_resolve: DnsResolve,
-    // VIPER-PATCH(preconnect-tunnel-gate): asked before the greeting.
-    gate: Option<Gate>,
 }
 
 impl<C, R> SocksConnector<C, R>
@@ -172,7 +162,6 @@ where
             version: Version::V5,
             dns_resolve: DnsResolve::Local,
             auth: None,
-            gate: None, // VIPER-PATCH(preconnect-tunnel-gate)
         }
     }
 
@@ -192,12 +181,6 @@ where
     #[inline]
     pub fn set_dns_mode(&mut self, dns_resolve: DnsResolve) {
         self.dns_resolve = dns_resolve;
-    }
-
-    // VIPER-PATCH(preconnect-tunnel-gate): the connector layer's gate.
-    #[inline]
-    pub(crate) fn set_gate(&mut self, gate: Option<Gate>) {
-        self.gate = gate;
     }
 }
 
@@ -229,7 +212,6 @@ where
         let dns_resolve = self.dns_resolve;
         let auth = self.auth.clone();
         let mut resolver = self.resolver.clone();
-        let gate = self.gate.clone(); // VIPER-PATCH(preconnect-tunnel-gate)
 
         let fut = async move {
             let host = dst.host().ok_or(SocksError::MissingHost)?;
@@ -259,11 +241,6 @@ where
                 DnsResolve::Remote => TargetAddr::Domain(Cow::Borrowed(host), port),
             };
 
-            // VIPER-PATCH(preconnect-tunnel-gate): before the greeting;
-            // shut, `socket` is dropped unwritten.
-            if Gate::ask(gate.as_ref()).is_err() {
-                return Err(SocksError::Gated);
-            }
             match version {
                 Version::V4 => {
                     // For SOCKS4, we connect directly to the target address.
