@@ -1,11 +1,12 @@
 //! VIPER-PATCH(preconnect-tunnel-gate): fork tests. A connector layer sets
-//! a gate on each attempt; shut, the attempt's socket is dropped before its
-//! first committing byte, on every route: a direct connection's TLS
-//! ClientHello, an HTTP proxy's `CONNECT`, a SOCKS5 proxy's greeting, and a
-//! `CONNECT` stream on an HTTP/2 proxy's session. Open, each writes as
-//! before. A preconnect a shut gate stopped takes the HTTP/2 connection of
-//! its key when there is one, and ends canceled, at once, when there is
-//! none.
+//! a gate on each attempt. Shut when the attempt starts, it opens no
+//! socket. Shut once it has started (open at the first ask, shut at the
+//! next), the attempt's socket is dropped before its first committing byte,
+//! on every route: a direct connection's TLS ClientHello, an HTTP proxy's
+//! `CONNECT`, a SOCKS5 proxy's greeting, and a `CONNECT` stream on an
+//! HTTP/2 proxy's session. Open, each writes as before. A preconnect a shut
+//! gate stopped takes the HTTP/2 connection of its key when there is one,
+//! and ends after its one attempt when there is none.
 
 use std::{
     future::Future,
@@ -14,7 +15,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -50,9 +51,21 @@ const BOTH: &[AlpnProtocol] = &[AlpnProtocol::HTTP2, AlpnProtocol::HTTP1];
 const PREFACE: usize = 24;
 const HEADERS: u8 = 1;
 
-/// The gate every attempt gets: open while `true`.
+/// The gate every attempt gets: how many times any was asked, and the ask
+/// from which on it is shut ([`OPEN`] never, [`SHUT`] always); and how many
+/// attempts the layer saw.
 #[derive(Clone)]
-struct Gate(Arc<AtomicBool>);
+struct Gate {
+    asks: Arc<AtomicUsize>,
+    shut_from: Arc<AtomicUsize>,
+    attempts: Arc<AtomicUsize>,
+}
+
+const OPEN: usize = usize::MAX;
+const SHUT: usize = 0;
+/// Open when the attempt starts, shut at its first committing byte: a
+/// session of its key came up while it connected.
+const AFTER_START: usize = 1;
 
 #[derive(Clone)]
 struct Gating<S>(S, Gate);
@@ -78,14 +91,22 @@ where
     }
 
     fn call(&mut self, mut target: Unnameable) -> Self::Future {
-        let open = Arc::clone(&(self.1).0);
-        target.set_gate(move || open.load(Ordering::SeqCst));
+        let gate = self.1.clone();
+        gate.attempts.fetch_add(1, Ordering::SeqCst);
+        target.set_gate(move || {
+            let ask = gate.asks.fetch_add(1, Ordering::SeqCst);
+            ask < gate.shut_from.load(Ordering::SeqCst)
+        });
         Box::pin(self.0.call(target))
     }
 }
 
-fn gate(open: bool) -> Gate {
-    Gate(Arc::new(AtomicBool::new(open)))
+fn gate(shut_from: usize) -> Gate {
+    Gate {
+        asks: Arc::default(),
+        shut_from: Arc::new(AtomicUsize::new(shut_from)),
+        attempts: Arc::default(),
+    }
 }
 
 /// A loopback listener that reads what each connection writes first (up to
@@ -150,13 +171,28 @@ async fn preconnect(client: &Client, uri: Uri) -> wreq::Result<()> {
     outcomes.pop().unwrap()
 }
 
+/// Shut when the attempt starts, the gate opens no socket; with no
+/// connection of its key to take, the preconnect ends after that one
+/// attempt and one ask, never starting again.
+#[tokio::test]
+async fn a_gate_shut_at_the_start_opens_no_socket_and_ends_after_one_attempt() {
+    let origin = listener().await;
+    let shut = gate(SHUT);
+    let client = client(&shut, None);
+    assert!(preconnect(&client, target(origin.port)).await.is_err());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(origin.read.lock().unwrap().is_empty(), "no TCP connection");
+    assert_eq!(shut.attempts.load(Ordering::SeqCst), 1, "one attempt");
+    assert_eq!(shut.asks.load(Ordering::SeqCst), 1, "one ask");
+}
+
 #[tokio::test]
 async fn a_shut_gate_stops_a_direct_connection_before_its_client_hello() {
     let origin = listener().await;
-    let shut = client(&gate(false), None);
+    let shut = client(&gate(AFTER_START), None);
     assert!(preconnect(&shut, target(origin.port)).await.is_err());
     assert_eq!(origin.reads(1).await, [0], "no ClientHello");
-    let open = client(&gate(true), None);
+    let open = client(&gate(OPEN), None);
     let _failed = preconnect(&open, target(origin.port)).await;
     let reads = origin.reads(2).await;
     assert!(reads[1] > 0, "an open gate's ClientHello: {reads:?}");
@@ -167,10 +203,10 @@ async fn a_shut_gate_stops_an_http_proxy_tunnel_before_its_connect() {
     let proxy = listener().await;
     let url = format!("http://127.0.0.1:{}", proxy.port);
     let route = || Some(wreq::Proxy::all(&url).unwrap());
-    let shut = client(&gate(false), route());
+    let shut = client(&gate(AFTER_START), route());
     assert!(preconnect(&shut, target(1)).await.is_err());
     assert_eq!(proxy.reads(1).await, [0], "no CONNECT");
-    let open = client(&gate(true), route());
+    let open = client(&gate(OPEN), route());
     let _failed = preconnect(&open, target(1)).await;
     let reads = proxy.reads(2).await;
     assert!(reads[1] > 0, "an open gate's CONNECT: {reads:?}");
@@ -182,10 +218,10 @@ async fn a_shut_gate_stops_a_socks5_tunnel_before_its_greeting() {
     let proxy = listener().await;
     let url = format!("socks5://127.0.0.1:{}", proxy.port);
     let route = || Some(wreq::Proxy::all(&url).unwrap());
-    let shut = client(&gate(false), route());
+    let shut = client(&gate(AFTER_START), route());
     assert!(preconnect(&shut, target(1)).await.is_err());
     assert_eq!(proxy.reads(1).await, [0], "no greeting, so no connect request");
-    let open = client(&gate(true), route());
+    let open = client(&gate(OPEN), route());
     let _failed = preconnect(&open, target(1)).await;
     let reads = proxy.reads(2).await;
     assert!(reads[1] > 0, "an open gate's greeting: {reads:?}");
@@ -195,12 +231,12 @@ async fn a_shut_gate_stops_a_socks5_tunnel_before_its_greeting() {
 async fn a_shut_gate_opens_no_connect_stream_on_an_http2_proxys_session() {
     let (origin, proxy) = (http1_origin().await, h2_proxy().await);
     let route = wreq::Proxy::all(&proxy.url).unwrap().alpn_protocols(BOTH);
-    let open = gate(false);
+    let open = gate(AFTER_START);
     let client = client(&open, Some(route));
     assert!(preconnect(&client, target(origin)).await.is_err());
     assert_eq!(proxy.accepted.load(Ordering::SeqCst), 1);
     assert_eq!(proxy.streams(0).await, 0, "the session, but no CONNECT stream");
-    open.0.store(true, Ordering::SeqCst);
+    open.shut_from.store(OPEN, Ordering::SeqCst);
     preconnect(&client, target(origin)).await.unwrap();
     assert_eq!(proxy.accepted.load(Ordering::SeqCst), 1, "the same session");
     assert_eq!(proxy.streams(1).await, 1, "an open gate's CONNECT stream");
@@ -236,7 +272,7 @@ impl wreq::dns::Resolve for HeldFirst {
 #[tokio::test]
 async fn a_preconnect_a_shut_gate_stopped_takes_its_keys_http2_connection() {
     let origin = h2_origin().await;
-    let open = gate(true);
+    let open = gate(OPEN);
     let resolver = HeldFirst {
         calls: Arc::default(),
         released: Arc::new(watch::channel(false).0),
@@ -254,7 +290,7 @@ async fn a_preconnect_a_shut_gate_stopped_takes_its_keys_http2_connection() {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
     preconnect(&client, uri.clone()).await.unwrap();
-    open.0.store(false, Ordering::SeqCst);
+    open.shut_from.store(SHUT, Ordering::SeqCst);
     resolver.released.send_replace(true);
     let later = tokio::time::timeout(Duration::from_secs(5), later).await;
     later.expect("the later preconnect ends").unwrap().pop().unwrap().unwrap();

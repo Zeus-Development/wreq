@@ -210,11 +210,12 @@ impl std::error::Error for Superseded {}
 
 // VIPER-PATCH(preconnect-tunnel-gate): a connector layer that knows an
 // attempt has become needless (its destination already has an HTTP/2
-// connection) stops it before it commits a byte: an HTTP proxy's
-// `CONNECT`, an HTTP/2 proxy's `CONNECT` stream, a SOCKS greeting, or a
-// direct connection's TLS ClientHello.
+// connection) stops it before it opens a socket, or before it commits a
+// byte: an HTTP proxy's `CONNECT`, an HTTP/2 proxy's `CONNECT` stream, a
+// SOCKS greeting, or a direct connection's TLS ClientHello.
 impl Unnameable {
-    /// Sets a check the connector asks right before the connection's first
+    /// Sets a check the connector asks when the attempt starts, before any
+    /// lookup or socket, and again right before the connection's first
     /// byte that commits it to its destination: before a tunnel's `CONNECT`
     /// is written to an HTTP proxy (after its TLS handshake with an HTTPS
     /// proxy), before a `CONNECT` stream is opened on an HTTP/2 proxy

@@ -730,6 +730,13 @@ impl Service<ConnectionDescriptor> for TransportConnector {
 
     #[inline]
     fn call(&mut self, descriptor: ConnectionDescriptor) -> Self::Future {
-        Box::pin(self.clone().connect_auto(descriptor))
+        let this = self.clone();
+        Box::pin(async move {
+            // VIPER-PATCH(preconnect-tunnel-gate): asked first, when the
+            // attempt starts, before any lookup or socket: shut, it opens
+            // nothing.
+            descriptor.gated()?;
+            this.connect_auto(descriptor).await
+        })
     }
 }
