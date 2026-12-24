@@ -100,6 +100,7 @@ entry takes `wreq-proto` from the branch `viper/wreq-proto-0.2.6`.
 | `h2-proxy-partition` | an HTTP/2 session to an HTTPS proxy (`h2-proxy-connect`) is kept for the request group (the client's partition) of the tunnel that opened it, so a tunnel of another group, a request's or a preconnect's, opens its own TLS connection and session to that proxy rather than a stream of the first group's, so two partitions never share one connection to a proxy (Viper's NET-PROXY-TLS-RESUME-1 measure) | none | fork: `tests/viper_h2_proxy_preconnect.rs`; Viper: `viper-net::proxy_h2 two_partitions_fetches_open_two_http2_connections_to_the_proxy` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `pool-retire` | a client may retire its pooled connections at once (`Client::retire_pooled`), as a browser does when its certificate verifier changes: idle connections are dropped, each open HTTP/2 connection (to an origin or a proxy) is retired so it closes without a GOAWAY once its streams end (wreq-proto's `h2-retire`, http2's `retire-quiet`), a connection checked out at the retire carries its request to its end and is not pooled again (a pool generation), and a connect in progress is dropped and made again once; TLS session stores are kept | none | fork: `tests/viper_pool_retire.rs`; Viper: `viper-net::retire a_retired_sessions_idle_connection_closes_and_its_in_flight_request_completes` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `preconnect-tunnel-gate` | **reverted, never pinned by Viper (Viper #6010 closed as measured).** A connector layer's gate (`Unnameable::set_gate`), asked before a preconnect's socket and its first committing byte, added at `714d3312` and `5a9fa384` and reverted in the next commit: the late tunnel opens it targeted were a test proxy's log order, not the wire's | none | none (its fork tests left with it) | Apache-2.0 (Viper's own change) | reverted; never offered |
+| `group-compact` | a request group (`Group`) keeps its criteria as one shared slice of exactly its entries, sorted by key, where a `BTreeMap` allocated room for 11 entries of 200 bytes for each clone: a clone shares the slice, a change makes a new one, and the largest criterion (a tunnel's `CONNECT` fields) is boxed, so a pool, a TLS session store or a caller's record that keeps a group per connection key takes about a tenth of the memory (Viper's NET-WREQ-GROUP-CLONES-1 measure). Equality, hash and the public API are unchanged, so every request finds the same connection | none | fork: `src/group.rs`'s tests; Viper: `viper-net::wreq_pin a_kept_group_shares_its_entries` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 
 ## typed-proxy-errors
 
@@ -809,6 +810,22 @@ commit restores this branch's source and tests to
 remains to inherit. A later need for the gate re-applies it with its own
 measure.
 
+## group-compact
+
+A `Group` was a `BTreeMap` from criterion to value. A group mostly holds one
+to four criteria, but a map's first insert allocates a leaf with room for 11,
+2,224 bytes with entries of 200, and each clone of the group allocates
+another. Groups are kept: in the pool's and the TLS session stores'
+connection keys, with the request's own group nested in the key, and in any
+record a caller keys by group. With the patch, a `Group` is an
+`Arc<[(GroupKey, GroupVariant)]>`: one entry per key, sorted by key, exactly
+as long as its entries. A clone shares the slice. `extend` finds the key's
+place by binary search and makes a slice one longer for a new key; for a key
+the group has, it replaces the value, in a copy if the slice is shared.
+`ConnectFields`, twice the size of any other value and rare, is boxed.
+Equality is the entries', and the hash is fed as the map's was: the length,
+then each key and value in key order. The public API is unchanged.
+
 ## Rebase procedure
 
 1. A new wreq release gets a new branch, `viper/wreq-<version>`, from the
@@ -857,3 +874,4 @@ measure.
 | NET-H2-PROXY-PARTITION-1 | the last commit of this range | the patch `h2-proxy-partition` |
 | NET-CERT-VERIFIER-FLUSH-1 | the last commit of this range | the patch `pool-retire`, and the workspace's wreq-proto and http2 at their branches' `h2-retire` and `retire-quiet` |
 | NET-PRECONNECT-TOPUP-RACE-1 | none pinned | the patch `preconnect-tunnel-gate` at `714d3312` and `5a9fa384`, then its revert: never pinned by Viper (#6010 closed as measured); Viper stays at NET-CERT-VERIFIER-FLUSH-1's pin |
+| NET-WREQ-GROUP-CLONES-1 | the last commit of this range | the patch `group-compact` |
