@@ -100,6 +100,7 @@ entry takes `wreq-proto` from the branch `viper/wreq-proto-0.2.6`.
 | `h2-proxy-partition` | an HTTP/2 session to an HTTPS proxy (`h2-proxy-connect`) is kept for the request group (the client's partition) of the tunnel that opened it, so a tunnel of another group, a request's or a preconnect's, opens its own TLS connection and session to that proxy rather than a stream of the first group's, so two partitions never share one connection to a proxy (Viper's NET-PROXY-TLS-RESUME-1 measure) | none | fork: `tests/viper_h2_proxy_preconnect.rs`; Viper: `viper-net::proxy_h2 two_partitions_fetches_open_two_http2_connections_to_the_proxy` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `pool-retire` | a client may retire its pooled connections at once (`Client::retire_pooled`), as a browser does when its certificate verifier changes: idle connections are dropped, each open HTTP/2 connection (to an origin or a proxy) is retired so it closes without a GOAWAY once its streams end (wreq-proto's `h2-retire`, http2's `retire-quiet`), a connection checked out at the retire carries its request to its end and is not pooled again (a pool generation), and a connect in progress is dropped and made again once; TLS session stores are kept | none | fork: `tests/viper_pool_retire.rs`; Viper: `viper-net::retire a_retired_sessions_idle_connection_closes_and_its_in_flight_request_completes` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `group-compact` | a request group (`Group`) keeps its criteria as one shared slice of exactly its entries, sorted by key, where a `BTreeMap` allocated room for 11 entries of 200 bytes for each clone: a clone shares the slice, a change makes a new one, and the largest criterion (a tunnel's `CONNECT` fields) is boxed, so a pool, a TLS session store or a caller's record that keeps a group per connection key takes about a tenth of the memory (Viper's NET-WREQ-GROUP-CLONES-1 measure). Equality, hash and the public API are unchanged, so every request finds the same connection | none | fork: `src/group.rs`'s tests; Viper: `viper-net::wreq_pin a_kept_group_shares_its_entries` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
+| `verify-store` | a caller's certificate check may give the trust store a chain is verified against, from the chain the server sent (`CertVerifyHook::trust_store`): a chain names the anchors it can end at (RFC 5280 section 6.1), so a client with a large anchor list need not keep every anchor parsed. Without one the client's store is used, as before | none | fork: `tests/viper_verify_hook.rs`'s `the_hooks_store_replaces_the_clients`; Viper: `viper-net::anchor_sets a_session_trusts_the_static_list_its_set_lends` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 
 ## typed-proxy-errors
 
@@ -825,6 +826,19 @@ the group has, it replaces the value, in a copy if the slice is shared.
 Equality is the entries', and the hash is fed as the map's was: the length,
 then each key and value in key order. The public API is unchanged.
 
+## verify-store
+
+The handshake's own verification reads the client's certificate store, which
+holds every anchor parsed: with a browser's list of about 120, some 800 KiB
+of heap, most of it never read, since a chain ends at one anchor. With the
+patch, `CertVerifyHook` has a second method, `trust_store`
+(`src/tls/verify.rs`), asked right before that verification with the chain
+the server sent; the store it gives takes the place of the client's for this
+one verification. Its default gives none, and the client's store is used, as
+before. Nothing else of the verification changes: its defaults, parameters,
+error and alert are the same. A resumed handshake verifies no chain and does
+not ask, and without a hook there is no one to ask.
+
 ## Rebase procedure
 
 1. A new wreq release gets a new branch, `viper/wreq-<version>`, from the
@@ -874,3 +888,4 @@ then each key and value in key order. The public API is unchanged.
 | NET-CERT-VERIFIER-FLUSH-1 | the last commit of this range | the patch `pool-retire`, and the workspace's wreq-proto and http2 at their branches' `h2-retire` and `retire-quiet` |
 | NET-PRECONNECT-TOPUP-RACE-1 | none pinned | the patch `preconnect-tunnel-gate` at `714d3312` and `5a9fa384`, then its revert: never pinned by Viper (#6010 closed as measured); Viper stays at NET-CERT-VERIFIER-FLUSH-1's pin |
 | NET-WREQ-GROUP-CLONES-1 | the last commit of this range | the patch `group-compact` |
+| NET-TRUST-STORE-IDLE-1 | the last commit of this range | the patch `verify-store` |
