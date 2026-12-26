@@ -30,7 +30,9 @@ use std::{
 use btls::{
     // VIPER-PATCH(async-verify-evidence)
     ssl::{SslAlert, SslRef, SslVerifyError, SslVerifyMode},
-    x509::X509VerifyError,
+    // VIPER-PATCH(verify-store)
+    stack::StackRef,
+    x509::{X509, X509VerifyError, store::X509Store},
 };
 // VIPER-PATCH(async-verify-evidence)
 use btls_sys as ffi;
@@ -62,6 +64,20 @@ pub trait CertVerifyHook: Send + Sync {
         // VIPER-PATCH(async-verify-evidence)
         evidence: &HandshakeEvidence<'_>,
     ) -> CertVerifyFuture;
+
+    // VIPER-PATCH(verify-store): the trust anchors of one verification may
+    // depend on the chain, which names the ones it can end at (RFC 5280
+    // section 6.1), so a caller need not keep all of them parsed.
+    /// The store holding the trust anchors `chain` (the server's
+    /// certificate first, as the server sent it) is verified against, in
+    /// place of the client's; `None`, the default, keeps the client's. It
+    /// is asked once per handshake that verifies a chain, right before the
+    /// handshake's own verification, so it must not block; a resumed
+    /// connection verifies none and does not ask.
+    fn trust_store(&self, chain: &StackRef<X509>) -> Option<X509Store> {
+        let _ = chain;
+        None
+    }
 }
 
 /// A shared [`CertVerifyHook`].
@@ -295,7 +311,7 @@ impl Verification {
         if state.running.is_none() {
             state.ran = true;
             // VIPER-PATCH(async-verify-evidence)
-            match library_verify(ssl) {
+            match library_verify(ssl, self.hook.as_ref()) {
                 Err(LibraryFailure::Setup) => return Err(internal),
                 Err(LibraryFailure::Verify(verify_error, alert))
                     if ssl.verify_mode().contains(SslVerifyMode::PEER) =>
@@ -382,7 +398,9 @@ fn der_chain(ssl: &SslRef) -> Result<Vec<Vec<u8>>, BoxError> {
 /// The library's own verification of `ssl`'s peer chain, as it runs it
 /// when no custom verification is set (BoringSSL's
 /// `ssl_crypto_x509_session_verify_cert_chain`, client side): the context's
-/// trust store (the connector sets no separate verify store), the
+/// trust store (the connector sets no separate verify store), unless `hook`
+// VIPER-PATCH(verify-store)
+/// gives another ([`CertVerifyHook::trust_store`]), the
 /// `ssl_server` defaults, the connection's verification parameters (its
 /// host among them) and, after a refused ECH offer, the public name. On
 // VIPER-PATCH(async-verify-evidence)
@@ -391,7 +409,8 @@ fn der_chain(ssl: &SslRef) -> Result<Vec<Vec<u8>>, BoxError> {
 #[allow(unsafe_code)]
 // VIPER-PATCH(async-verify-evidence): fork review F2: a setup failure is
 // told apart from a verification result.
-fn library_verify(ssl: &SslRef) -> Result<(), LibraryFailure> {
+// VIPER-PATCH(verify-store)
+fn library_verify(ssl: &SslRef, hook: &dyn CertVerifyHook) -> Result<(), LibraryFailure> {
     struct StoreContext(*mut ffi::X509_STORE_CTX);
     impl Drop for StoreContext {
         fn drop(&mut self) {
@@ -408,7 +427,9 @@ fn library_verify(ssl: &SslRef) -> Result<(), LibraryFailure> {
         // VIPER-PATCH(async-verify-evidence)
         return Err(LibraryFailure::Setup);
     };
-    // SAFETY: `ssl`, its context, `chain` and `leaf` are live for this call;
+    // VIPER-PATCH(verify-store): kept until the verification is over.
+    let own = hook.trust_store(chain);
+    // SAFETY: `ssl`, its context, `chain`, `leaf` and `own` are live for this call;
     // the store context is initialized before use and freed by `StoreContext`.
     unsafe {
         let ctx = ffi::X509_STORE_CTX_new();
@@ -418,7 +439,11 @@ fn library_verify(ssl: &SslRef) -> Result<(), LibraryFailure> {
         }
         let ctx = StoreContext(ctx);
         let raw = ssl.as_ptr();
-        let store = ffi::SSL_CTX_get_cert_store(ffi::SSL_get_SSL_CTX(raw));
+        // VIPER-PATCH(verify-store)
+        let store = own.as_ref().map_or_else(
+            || ffi::SSL_CTX_get_cert_store(ffi::SSL_get_SSL_CTX(raw)),
+            |store| store.as_ptr(),
+        );
         let (mut name, mut name_len) = (ptr::null(), 0);
         ffi::SSL_get0_ech_name_override(raw, &mut name, &mut name_len);
         let param = || ffi::X509_STORE_CTX_get0_param(ctx.0);

@@ -5,6 +5,8 @@
 //! VIPER-PATCH(async-verify-evidence): the hook sees the stapled OCSP
 //! response and the SCT list, may answer later without blocking the
 //! thread, and refuses inside the handshake.
+//! VIPER-PATCH(verify-store): the hook may give the store a chain is
+//! verified against.
 
 use std::{
     pin::Pin,
@@ -21,9 +23,16 @@ use btls::{
     nid::Nid,
     pkey::{PKey, Private},
     ssl::{Ssl, SslContext, SslContextBuilder, SslMethod, SslVerifyMode, SslVersion},
+    // VIPER-PATCH(verify-store)
+    stack::StackRef,
     x509::{
-        X509, X509Builder, X509NameBuilder, X509VerifyError,
+        X509,
+        X509Builder,
+        X509NameBuilder,
+        X509VerifyError,
         extension::{BasicConstraints, SubjectAlternativeName},
+        // VIPER-PATCH(verify-store)
+        store::{X509Store, X509StoreBuilder},
     },
 };
 use tokio::{
@@ -566,4 +575,55 @@ async fn with_verification_off_a_chain_the_library_refuses_still_goes_to_the_hoo
     }
     let calls = vec![(1, "127.0.0.1".to_owned()); 2];
     assert_eq!(*hook.calls.lock().unwrap(), calls);
+}
+
+// VIPER-PATCH(verify-store): a hook that gives the store holding `anchor`,
+// and records the leaf it was asked for.
+struct Trusting {
+    anchor: X509,
+    asked: Mutex<Vec<Vec<u8>>>,
+}
+
+impl CertVerifyHook for Trusting {
+    fn verify(&self, _: &[&[u8]], _: &str, _: &HandshakeEvidence<'_>) -> CertVerifyFuture {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn trust_store(&self, chain: &StackRef<X509>) -> Option<X509Store> {
+        let leaf = chain.get(0).unwrap().to_der().unwrap();
+        self.asked.lock().unwrap().push(leaf);
+        let mut store = X509StoreBuilder::new().unwrap();
+        store.add_cert(&self.anchor).unwrap();
+        Some(store.build())
+    }
+}
+
+/// The hook's store replaces the client's, both ways: a chain only the
+/// hook's store anchors is accepted, and one only the client's anchors is
+/// refused before any request byte, with the library's own result. The hook
+/// is asked once per handshake, with the chain the server sent.
+#[tokio::test]
+async fn the_hooks_store_replaces_the_clients() {
+    let (served, other) = (pki((-1, 30)), pki((-1, 30)));
+    let trusting = |pki: &Pki| {
+        Arc::new(Trusting {
+            anchor: pki.ca.clone(),
+            asked: Mutex::default(),
+        })
+    };
+    let (url, received) = origin(&served).await;
+    let hook = trusting(&served);
+    let client = builder(&other, Arc::clone(&hook) as _).build().unwrap();
+    assert_eq!(client.get(&url).send().await.unwrap().status(), 200);
+    assert!(received.await.unwrap().is_some_and(|bytes| bytes > 0));
+    assert_eq!(*hook.asked.lock().unwrap(), [served.leaf.to_der().unwrap()]);
+
+    let (url, received) = origin(&served).await;
+    let client = builder(&served, trusting(&other)).build().unwrap();
+    let error = client.get(&url).send().await.unwrap_err();
+    assert_eq!(
+        refusal(&error).verify_error(),
+        Some(X509VerifyError::UNABLE_TO_GET_ISSUER_CERT_LOCALLY)
+    );
+    assert!(matches!(received.await.unwrap(), None | Some(0)));
 }
