@@ -100,6 +100,7 @@ entry takes `wreq-proto` from the branch `viper/wreq-proto-0.2.6`.
 | `h2-proxy-partition` | an HTTP/2 session to an HTTPS proxy (`h2-proxy-connect`) is kept for the request group (the client's partition) of the tunnel that opened it, so a tunnel of another group, a request's or a preconnect's, opens its own TLS connection and session to that proxy rather than a stream of the first group's, so two partitions never share one connection to a proxy (Viper's NET-PROXY-TLS-RESUME-1 measure) | none | fork: `tests/viper_h2_proxy_preconnect.rs`; Viper: `viper-net::proxy_h2 two_partitions_fetches_open_two_http2_connections_to_the_proxy` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `pool-retire` | a client may retire its pooled connections at once (`Client::retire_pooled`), as a browser does when its certificate verifier changes: idle connections are dropped, each open HTTP/2 connection (to an origin or a proxy) is retired so it closes without a GOAWAY once its streams end (wreq-proto's `h2-retire`, http2's `retire-quiet`), a connection checked out at the retire carries its request to its end and is not pooled again (a pool generation), and a connect in progress is dropped and made again once; TLS session stores are kept | none | fork: `tests/viper_pool_retire.rs`; Viper: `viper-net::retire a_retired_sessions_idle_connection_closes_and_its_in_flight_request_completes` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 | `group-compact` | a request group (`Group`) keeps its criteria as one shared slice of exactly its entries, sorted by key, where a `BTreeMap` allocated room for 11 entries of 200 bytes for each clone: a clone shares the slice, a change makes a new one, and the largest criterion (a tunnel's `CONNECT` fields) is boxed, so a pool, a TLS session store or a caller's record that keeps a group per connection key takes about a tenth of the memory (Viper's NET-WREQ-GROUP-CLONES-1 measure). Equality, hash and the public API are unchanged, so every request finds the same connection | none | fork: `src/group.rs`'s tests; Viper: `viper-net::wreq_pin a_kept_group_shares_its_entries` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
+| `shared-fields` | a request's fields that no send changes are shared, not copied: `OrigHeaderMap`, the order and case of a head, holds its map in an `Arc`, so a clone is a reference count and `insert` and `extend` copy a shared map first; `RequestBuilder::connect_headers` and `Client::preconnect_with_connect_fields` take a map or an `Arc` of one (`impl Into<Arc<HeaderMap>>`), which the request's options, its connection's key and descriptor and its retries then share; and `version_fields` keeps one map per request. A tunnel's `CONNECT` fields are still one key by value: the shared pointer is only the comparison's fast path. A client sends each request of a page with the same tunnel fields and clones the request's order for a resend, some 4,500 header maps in one page load (Viper's NET-WREQ-SHARED-FIELDS-1 measure). The bytes written, equality, hash and every call's result are unchanged | RFC 9110 section 9.3.6 | fork: `src/header.rs`'s and `src/client/layer/config.rs`'s tests, `tests/viper_h2_proxy.rs`, `tests/viper_version_fields.rs`, `tests/viper_connect_head.rs`; Viper: `viper-net::wreq_pin a_tunnels_shared_fields_are_not_copied` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner |
 
 ## typed-proxy-errors
 
@@ -821,9 +822,35 @@ record a caller keys by group. With the patch, a `Group` is an
 as long as its entries. A clone shares the slice. `extend` finds the key's
 place by binary search and makes a slice one longer for a new key; for a key
 the group has, it replaces the value, in a copy if the slice is shared.
-`ConnectFields`, twice the size of any other value and rare, is boxed.
+`ConnectFields`, twice the size of any other value and rare, was boxed until
+`shared-fields` made it three words.
 Equality is the entries', and the hash is fed as the map's was: the length,
 then each key and value in key order. The public API is unchanged.
+
+## shared-fields
+
+A client clones each request's `OrigHeaderMap` before it sends it, in case it
+must send it again, and a request through a proxy's tunnel carries its
+`CONNECT` fields and their order into the request's options, the retry
+layer's copy of them, the connection's key and each clone of its descriptor.
+None of these is changed on the way, and every request of a session has the
+same tunnel fields, yet each was a new `HeaderMap`: two or three allocations
+and a reference count per name and value.
+
+With the patch these are shared. `OrigHeaderMap` is an
+`Arc<HeaderMap<HeaderCaseName>>`: a clone shares it, `insert` and `extend`
+copy it first when it is shared (`Arc::make_mut`), and taking it apart copies
+it only when another holder is left. `ConnectFields` holds an
+`Arc<HeaderMap>`, and the two calls that set it take a map, as before, or the
+caller's own `Arc`. It is copied once, for a tunnel that is opened. A
+request's `VersionFields` are one `Arc`, and their values go on the head from
+it, as `headers` puts them. `ConnectFields`, now three words, is no longer
+boxed in a `Group`.
+
+The key of a tunnel keeps its meaning. `ConnectFields` compares its map, its
+order name by name with the spelling, and whether the tunnel is forced; two
+equal ones made apart are equal and hash alike. A pointer both hold only
+answers "equal" before the values are read.
 
 ## Rebase procedure
 
@@ -873,4 +900,5 @@ then each key and value in key order. The public API is unchanged.
 | NET-H2-PROXY-PARTITION-1 | the last commit of this range | the patch `h2-proxy-partition` |
 | NET-CERT-VERIFIER-FLUSH-1 | the last commit of this range | the patch `pool-retire`, and the workspace's wreq-proto and http2 at their branches' `h2-retire` and `retire-quiet` |
 | NET-PRECONNECT-TOPUP-RACE-1 | none pinned | the patch `preconnect-tunnel-gate` at `714d3312` and `5a9fa384`, then its revert: never pinned by Viper (#6010 closed as measured); Viper stays at NET-CERT-VERIFIER-FLUSH-1's pin |
-| NET-WREQ-GROUP-CLONES-1 | the last commit of this range | the patch `group-compact` |
+| NET-WREQ-GROUP-CLONES-1 | none pinned alone: NET-WREQ-SHARED-FIELDS-1's pin carries it | the patch `group-compact` |
+| NET-WREQ-SHARED-FIELDS-1 | the last commit of this range | the patch `shared-fields` |

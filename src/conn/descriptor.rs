@@ -231,7 +231,8 @@ impl ConnectionDescriptor {
     // VIPER-PATCH(request-connect-fields): the tunnel's `CONNECT` fields.
     /// Return the fields of the tunnel's `CONNECT`, if the request set any.
     #[inline]
-    pub(crate) fn connect_headers(&self) -> Option<&HeaderMap> {
+    // VIPER-PATCH(shared-fields): the shared map.
+    pub(crate) fn connect_headers(&self) -> Option<&Arc<HeaderMap>> {
         self.connect_fields.as_ref().map(|fields| &fields.0)
     }
 

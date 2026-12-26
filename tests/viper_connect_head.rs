@@ -126,3 +126,42 @@ async fn without_an_order_the_head_is_unchanged() {
         "CONNECT origin.test:443 HTTP/1.1\r\nHost: origin.test:443\r\n\r\n"
     );
 }
+
+// VIPER-PATCH(shared-fields): a request sent again after its caller changed
+// the order it had shared writes the changed head, and the first order still
+// writes the first.
+#[tokio::test]
+async fn a_request_sent_after_a_shared_order_changed_writes_the_changed_head() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let (heads, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            heads.send(read_head(&mut stream).await).unwrap();
+            let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.write_all(answer).await.unwrap();
+        }
+    });
+    let client = Client::builder().no_proxy().http1_only().build().unwrap();
+    let mut fields = HeaderMap::new();
+    for (name, value) in [("x-one", "1"), ("x-two", "2")] {
+        fields.insert(name, HeaderValue::from_static(value));
+    }
+    let mut first = OrigHeaderMap::new();
+    first.insert("X-One");
+    let mut changed = first.clone();
+    changed.insert("X-Two");
+    for (order, expected) in [
+        (&first, ["X-One: 1", "x-two: 2"]),
+        (&changed, ["X-One: 1", "X-Two: 2"]),
+        (&first, ["X-One: 1", "x-two: 2"]),
+    ] {
+        let request = client.get(&url).headers(fields.clone());
+        request.orig_headers(order.clone()).send().await.unwrap();
+        let head = seen.recv().await.unwrap();
+        let own = head
+            .lines()
+            .filter(|line| line.to_ascii_lowercase().starts_with("x-"));
+        assert_eq!(own.collect::<Vec<_>>(), expected, "{head}");
+    }
+}

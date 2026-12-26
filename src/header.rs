@@ -4,6 +4,9 @@
 //! number of types used for interacting with `HeaderMap`. These types allow representing both
 //! HTTP/1 and HTTP/2 headers.
 
+// VIPER-PATCH(shared-fields): a clone shares the map.
+use std::sync::Arc;
+
 use bytes::Bytes;
 pub use http::header::*;
 use wreq_proto::ext::OnPreserveHeaderCallback;
@@ -30,8 +33,11 @@ pub trait IntoHeaderCaseName: sealed::Sealed {
 /// in the request or response, but also maintains the insertion order of headers. This makes
 /// it suitable for use cases where the order of headers matters, such as HTTP/1.x message
 /// serialization, proxying, or reproducing requests/responses exactly as received.
+// VIPER-PATCH(shared-fields): a client clones a request's order for a resend,
+// and a tunnel's for its pool key, on every request, while neither changes. A
+// clone shares the map, and `insert` and `extend` copy a shared one first.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct OrigHeaderMap(HeaderMap<HeaderCaseName>);
+pub struct OrigHeaderMap(Arc<HeaderMap<HeaderCaseName>>);
 
 // ===== impl OrigHeaderMap =====
 
@@ -39,13 +45,13 @@ impl OrigHeaderMap {
     /// Creates a new, empty [`OrigHeaderMap`].
     #[inline]
     pub fn new() -> Self {
-        Self(HeaderMap::default())
+        Self(Arc::default()) // VIPER-PATCH(shared-fields)
     }
 
     /// Creates an empty [`OrigHeaderMap`] with the specified capacity.
     #[inline]
     pub fn with_capacity(size: usize) -> Self {
-        Self(HeaderMap::with_capacity(size))
+        Self(Arc::new(HeaderMap::with_capacity(size))) // VIPER-PATCH(shared-fields)
     }
 
     /// Insert a new header name into the collection.
@@ -63,18 +69,22 @@ impl OrigHeaderMap {
         N: IntoHeaderCaseName,
     {
         let header_case_name = orig.into_header_case_name();
+        // VIPER-PATCH(shared-fields): a shared map is copied before it changes.
         match &header_case_name.inner {
             Repr::Cased(bytes) => HeaderName::from_bytes(bytes)
-                .map(|header_name| self.0.append(header_name, header_case_name))
+                .map(|name| Arc::make_mut(&mut self.0).append(name, header_case_name))
                 .unwrap_or(false),
-            Repr::Standard(header_name) => self.0.append(header_name.clone(), header_case_name),
+            Repr::Standard(name) => {
+                Arc::make_mut(&mut self.0).append(name.clone(), header_case_name)
+            }
         }
     }
 
     /// Extends the map with all entries from another [`OrigHeaderMap`], preserving order.
     #[inline]
     pub fn extend(&mut self, iter: OrigHeaderMap) {
-        self.0.extend(iter.0);
+        // VIPER-PATCH(shared-fields): a shared map is copied before it changes.
+        Arc::make_mut(&mut self.0).extend(Arc::unwrap_or_clone(iter.0));
     }
 
     /// Returns the number of headers stored in the map.
@@ -97,6 +107,13 @@ impl OrigHeaderMap {
     #[inline]
     pub fn iter(&self) -> impl Iterator<Item = (&HeaderName, &HeaderCaseName)> {
         self.0.iter()
+    }
+
+    // VIPER-PATCH(shared-fields): a comparison's fast path.
+    /// Whether the two are clones that still share one map.
+    #[inline]
+    pub(crate) fn shares(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
@@ -182,7 +199,7 @@ impl IntoIterator for OrigHeaderMap {
 
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
-        self.0.into_iter()
+        Arc::unwrap_or_clone(self.0).into_iter() // VIPER-PATCH(shared-fields)
     }
 }
 
@@ -490,5 +507,39 @@ mod test {
             1,
             "Host header should be preserved"
         );
+    }
+
+    // VIPER-PATCH(shared-fields): the test below.
+    #[test]
+    fn a_clone_shares_the_map_until_one_of_the_two_changes() {
+        let names = |map: &OrigHeaderMap| -> Vec<Vec<u8>> {
+            map.iter().map(|(_, case)| case.as_ref().to_vec()).collect()
+        };
+        let mut order = OrigHeaderMap::new();
+        order.insert("Host");
+        order.insert("User-Agent");
+        let kept = order.clone();
+        assert!(kept.shares(&order), "a clone copies nothing");
+        assert_eq!(kept, order);
+
+        order.insert("Accept");
+        assert!(!kept.shares(&order));
+        assert_eq!(names(&kept), [&b"Host"[..], b"User-Agent"]);
+        assert_eq!(names(&order), [&b"Host"[..], b"User-Agent", b"Accept"]);
+
+        // Extending a clone, with a map that is shared itself, changes
+        // neither of the two it came from.
+        let mut longer = kept.clone();
+        let mut more = OrigHeaderMap::new();
+        more.insert(http::header::COOKIE);
+        longer.extend(more.clone());
+        assert_eq!(names(&longer), [&b"Host"[..], b"User-Agent", b"cookie"]);
+        assert_eq!(names(&kept), [&b"Host"[..], b"User-Agent"]);
+        assert_eq!(names(&more), [b"cookie"]);
+
+        // Taking a shared map apart leaves the other whole.
+        let taken: Vec<_> = kept.clone().into_iter().collect();
+        assert_eq!(taken.len(), 2);
+        assert_eq!(names(&kept), [&b"Host"[..], b"User-Agent"]);
     }
 }

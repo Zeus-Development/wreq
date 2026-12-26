@@ -107,3 +107,25 @@ async fn the_order_of_the_fields_holds() {
         assert_eq!(response.text().await.unwrap(), expected);
     }
 }
+
+// VIPER-PATCH(shared-fields): the fields go on the head one by one, from the
+// map the request keeps, as `headers` puts them.
+/// Every value of a field goes on the head, in the place and instead of the
+/// values the request had.
+#[tokio::test]
+async fn a_field_with_two_values_replaces_the_requests_own() {
+    let mut fields = priority("u=1");
+    fields.append("priority", HeaderValue::from_static("i"));
+    let mut own = HeaderMap::new();
+    for (name, value) in [("x-a", "1"), ("priority", "u=7"), ("priority", "u=6"), ("x-b", "1")] {
+        own.append(name, HeaderValue::from_static(value));
+    }
+    let client = Client::builder().no_proxy().http2_only().build().unwrap();
+    for (server, expected) in [(echo(), "u=1,i"), (names(), "x-a,priority,x-b")] {
+        let builder = client.get(format!("http://{}/", server.addr()));
+        let builder = builder.headers(own.clone());
+        let builder = builder.version_fields(&[Version::HTTP_2], fields.clone());
+        let response = builder.send().await.unwrap();
+        assert_eq!(response.text().await.unwrap(), expected);
+    }
+}

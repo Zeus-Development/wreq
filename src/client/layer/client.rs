@@ -347,7 +347,11 @@ where
 
         // VIPER-PATCH(version-fields): the connection's version is known
         // now; fields meant for some versions only stay on a listed one's.
-        if let Some(fields) = req.extensions_mut().remove::<VersionFields>() {
+        // VIPER-PATCH(shared-fields): kept as an `Arc`.
+        if let Some(fields) = req
+            .extensions_mut()
+            .remove::<std::sync::Arc<VersionFields>>()
+        {
             let version = if pooled.is_http2() {
                 Version::HTTP_2
             } else {

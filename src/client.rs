@@ -488,10 +488,11 @@ impl Client {
         uri: Uri,
         count: usize,
         group: Option<Group>,
-        headers: HeaderMap,
+        // VIPER-PATCH(shared-fields): or a shared map, as a request takes it.
+        headers: impl Into<Arc<HeaderMap>>,
         order: Option<OrigHeaderMap>,
     ) -> impl Future<Output = Vec<crate::Result<()>>> + Send + 'static {
-        let fields = Some(ConnectFields(headers, order, false)); // VIPER-PATCH(ws-tunnel)
+        let fields = Some(ConnectFields(headers.into(), order, false)); // VIPER-PATCH(ws-tunnel)
         self.preconnect_fields(uri, count, group, fields)
     }
 

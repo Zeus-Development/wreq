@@ -52,9 +52,9 @@ impl_group_variants! {
     Proxy(Matcher),
     SocketBind(Option<SocketBindOptions>),
     // VIPER-PATCH(request-connect-fields): a tunnel's `CONNECT` fields.
-    // VIPER-PATCH(group-compact): boxed, since it is rare and twice the size
-    // of any other criterion.
-    ConnectFields(Box<ConnectFields>),
+    // VIPER-PATCH(shared-fields): three words since its maps are shared, so no
+    // longer boxed as `group-compact` had it.
+    ConnectFields(ConnectFields),
 }
 
 /// A logical identifier for request grouping.
@@ -112,9 +112,10 @@ impl Group {
     /// Groups the request by the fields of its tunnel's `CONNECT`.
     #[inline]
     pub(crate) fn connect_fields(&mut self, fields: Option<ConnectFields>) -> &mut Self {
-        // VIPER-PATCH(group-compact): boxed.
-        let fields = fields.map(|fields| GroupVariant::ConnectFields(Box::new(fields)));
-        self.extend(GroupKey::ConnectFields, fields)
+        self.extend(
+            GroupKey::ConnectFields,
+            fields.map(GroupVariant::ConnectFields),
+        )
     }
 
     /// Creates a nested request group.
@@ -322,7 +323,7 @@ mod tests {
         let map = BTreeMap::from([
             (
                 GroupKey::ConnectFields,
-                GroupVariant::ConnectFields(Box::new(fields())),
+                GroupVariant::ConnectFields(fields()),
             ),
             (GroupKey::SocketBind, GroupVariant::SocketBind(None)),
             (GroupKey::Proxy, GroupVariant::Proxy(proxy())),

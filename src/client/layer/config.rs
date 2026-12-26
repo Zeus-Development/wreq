@@ -25,7 +25,9 @@ pub(crate) struct DefaultHeaders;
 // of several protocols is decided by the server, RFC 7301 section 3.2).
 /// Fields of a request kept after checkout on a connection of the listed
 /// versions only.
-#[derive(Debug, Clone)]
+// VIPER-PATCH(shared-fields): a request keeps them as an `Arc`, so that a
+// retry's clone of its extensions copies neither list.
+#[derive(Debug)]
 pub(crate) struct VersionFields {
     pub versions: Vec<Version>,
     pub headers: HeaderMap,
@@ -63,7 +65,10 @@ impl VersionFields {
 #[derive(Debug, Clone, Default)]
 // VIPER-PATCH(connect-head-fields): and the head's order and case.
 // VIPER-PATCH(ws-tunnel): and whether an `http` destination tunnels too.
-pub(crate) struct ConnectFields(pub HeaderMap, pub Option<OrigHeaderMap>, pub bool);
+// VIPER-PATCH(shared-fields): the map is shared, as the order's is: a
+// request's options, its connection's key and descriptor and each retry of it
+// hold a copy, and a caller gives all its requests the same fields.
+pub(crate) struct ConnectFields(pub Arc<HeaderMap>, pub Option<OrigHeaderMap>, pub bool);
 
 // VIPER-PATCH(connect-head-fields): `OrigHeaderMap`'s own equality ignores
 // the order of its names, which is the head's order here: two orders are
@@ -72,8 +77,11 @@ impl PartialEq for ConnectFields {
     fn eq(&self, other: &Self) -> bool {
         let same = match (&self.1, &other.1) {
             (Some(mine), Some(theirs)) => {
-                let theirs = theirs.iter().map(|(_, case)| case);
-                mine.iter().map(|(_, case)| case).eq(theirs)
+                // VIPER-PATCH(shared-fields): one map is equal to itself; two
+                // maps are compared by value. `Arc`'s equality does the same
+                // for the fields below.
+                let names = theirs.iter().map(|(_, case)| case);
+                mine.shares(theirs) || mine.iter().map(|(_, case)| case).eq(names)
             }
             (mine, theirs) => mine.is_none() && theirs.is_none(),
         };
@@ -251,5 +259,60 @@ where
         }
 
         Either::Left(self.inner.call(req))
+    }
+}
+
+// VIPER-PATCH(shared-fields): the pool key keeps its meaning.
+#[cfg(test)]
+mod tests {
+    use std::hash::DefaultHasher;
+
+    use super::*;
+
+    /// The fields `user-agent: agent` in an order of `names`.
+    fn fields(agent: &'static str, names: &[&'static str]) -> ConnectFields {
+        let mut headers = HeaderMap::new();
+        headers.insert("user-agent", HeaderValue::from_static(agent));
+        let mut order = OrigHeaderMap::new();
+        for name in names {
+            order.insert(*name);
+        }
+        ConnectFields(headers.into(), Some(order), false)
+    }
+
+    fn hash_of(fields: &ConnectFields) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        fields.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    #[test]
+    fn tunnel_fields_are_one_key_by_value_and_shared_by_clones() {
+        const ORDER: &[&str] = &["Host", "User-Agent"];
+        let own = fields("a", ORDER);
+        let clone = own.clone();
+        assert!(Arc::ptr_eq(&own.0, &clone.0), "a clone copies nothing");
+        assert!(matches!((&own.1, &clone.1), (Some(a), Some(b)) if a.shares(b)));
+
+        // Made apart, equal by value: the same key.
+        let apart = fields("a", ORDER);
+        assert!(!Arc::ptr_eq(&own.0, &apart.0));
+        for same in [&clone, &apart] {
+            assert_eq!(&own, same);
+            assert_eq!(hash_of(&own), hash_of(same));
+        }
+
+        // Another value, order, spelling or tunnel: another key.
+        let forced = ConnectFields(Arc::clone(&own.0), own.1.clone(), true);
+        let unordered = ConnectFields(Arc::clone(&own.0), None, false);
+        for other in [
+            fields("b", ORDER),
+            fields("a", &["User-Agent", "Host"]),
+            fields("a", &["Host", "user-agent"]),
+            forced,
+            unordered,
+        ] {
+            assert_ne!(own, other);
+        }
     }
 }

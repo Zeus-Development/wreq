@@ -520,8 +520,10 @@ impl TransportConnector {
                         // VIPER-PATCH(request-connect-fields): the request's
                         // own fields, in place of the proxy's of their names.
                         let fields = descriptor.connect_headers().cloned();
-                        if let Some(fields) = fields.clone() {
-                            tunnel = tunnel.with_headers(fields);
+                        // VIPER-PATCH(shared-fields): copied here alone, for
+                        // the tunnel that is opened.
+                        if let Some(fields) = fields.as_deref() {
+                            tunnel = tunnel.with_headers(fields.clone());
                         }
                         // VIPER-PATCH(connect-head-fields): the head's order.
                         let order = descriptor.connect_order().cloned();
@@ -553,7 +555,7 @@ impl TransportConnector {
                                 // VIPER-PATCH(connect-auth-hook): and the hook.
                                 // VIPER-PATCH(h2-request-407-end): and
                                 // whether a request is bound to it.
-                                (alpn, fields.as_ref(), order.as_ref(), auth),
+                                (alpn, fields.as_deref(), order.as_ref(), auth),
                                 descriptor.preconnect(),
                                 connector.clone(),
                                 &uri,

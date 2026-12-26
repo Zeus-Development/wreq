@@ -823,9 +823,20 @@ impl RequestBuilder {
     /// others keep their order. Without it, nothing changes.
     pub fn version_fields(mut self, versions: &[Version], headers: HeaderMap) -> RequestBuilder {
         if let Ok(ref mut req) = self.request {
-            crate::util::replace_headers(req.headers_mut(), headers.clone());
+            // VIPER-PATCH(shared-fields): as `replace_headers` puts them, from
+            // the one map the request keeps.
+            for name in headers.keys() {
+                let mut values = headers.get_all(name).iter();
+                if let Some(first) = values.next() {
+                    req.headers_mut().insert(name.clone(), first.clone());
+                }
+                for value in values {
+                    req.headers_mut().append(name.clone(), value.clone());
+                }
+            }
             let versions = versions.to_vec();
-            (req.extensions_mut()).insert(VersionFields { versions, headers });
+            let fields = std::sync::Arc::new(VersionFields { versions, headers });
+            req.extensions_mut().insert(fields);
         }
         self
     }
@@ -840,12 +851,19 @@ impl RequestBuilder {
     /// tunnel serves only requests with the same fields. A request that is
     /// forwarded by the proxy, goes through a SOCKS proxy or goes direct does
     /// not send them. Without it, nothing changes.
-    pub fn connect_headers(mut self, headers: HeaderMap) -> RequestBuilder {
+    // VIPER-PATCH(shared-fields): or a shared map, which stays the only one.
+    /// A caller whose requests all send the same fields can give each the same
+    /// `Arc<HeaderMap>`: the request, its connection's key and its retries then
+    /// share that map, and two keys holding it compare without reading it.
+    pub fn connect_headers(
+        mut self,
+        headers: impl Into<std::sync::Arc<HeaderMap>>,
+    ) -> RequestBuilder {
         if let Ok(ref mut req) = self.request {
             let options = req.config_mut::<RequestOptions>().get_or_insert_default();
             // VIPER-PATCH(ws-tunnel): the forced tunnel is kept.
             let ConnectFields(_, order, tunnel) = options.connect_fields.take().unwrap_or_default();
-            options.connect_fields = Some(ConnectFields(headers, order, tunnel));
+            options.connect_fields = Some(ConnectFields(headers.into(), order, tunnel));
         }
         self
     }

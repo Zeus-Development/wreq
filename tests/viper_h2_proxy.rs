@@ -349,6 +349,39 @@ async fn a_requests_connect_fields_go_on_its_own_tunnel_only() {
     }
 }
 
+// VIPER-PATCH(shared-fields): requests given one shared map of `CONNECT`
+// fields take one tunnel, as does a request whose equal map was made apart;
+// a caller that changes its map gets a tunnel with the changed fields, and
+// the requests sharing the first map keep theirs.
+#[tokio::test]
+async fn a_shared_map_of_connect_fields_keys_a_tunnel_by_its_values() {
+    let origin = origin().await;
+    let proxy = proxy(HTTP1_ONLY, None).await;
+    let client = client(&proxy, Some(&[AlpnProtocol::HTTP1]));
+    let url = format!("https://127.0.0.1:{origin}/");
+    let made = |value: &'static str| {
+        let mut fields = http::HeaderMap::new();
+        let value = http::HeaderValue::from_static(value);
+        fields.insert("proxy-authorization", value);
+        fields
+    };
+    let shared = Arc::new(made("Basic b25l"));
+    let mut changed = Arc::clone(&shared);
+    let other = http::HeaderValue::from_static("Basic dHdv");
+    Arc::make_mut(&mut changed).insert("proxy-authorization", other);
+    let send = |request: wreq::RequestBuilder| async move {
+        let body = request.send().await.unwrap().text().await.unwrap();
+        assert_eq!(body, origin.to_string());
+    };
+    for fields in [&shared, &shared, &changed, &shared, &changed] {
+        let request = client.get(&url).connect_headers(Arc::clone(fields));
+        send(request).await;
+    }
+    send(client.get(&url).connect_headers(made("Basic b25l"))).await;
+    let connects = ["Basic b25l", "Basic dHdv"].map(|value| Some(value.to_owned()));
+    assert_eq!(*proxy.connects.lock().unwrap(), connects);
+}
+
 // VIPER-PATCH(connect-head-fields): a request's `CONNECT` order holds over
 // HTTP/2 (names in lower case, RFC 9113 section 8.2.1) and HTTP/1.1, and is
 // part of the tunnel's key. (A connection-specific field such as
