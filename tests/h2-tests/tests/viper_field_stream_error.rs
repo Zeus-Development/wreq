@@ -3,6 +3,7 @@
 // the connection (RFC 9113 sections 8.1.1 and 8.2.1), and the dynamic table
 // stays the peer's (RFC 7541 section 2.3.2).
 
+use futures::StreamExt;
 use h2_support::prelude::*;
 
 const HEADERS: u8 = 1;
@@ -35,7 +36,7 @@ fn get() -> Request<()> {
     Request::get("https://example.com/").body(()).unwrap()
 }
 
-fn asked(stream: u32) -> Mock<h2::frame::Headers> {
+fn asked(stream: u32) -> frames::Mock<h2::frame::Headers> {
     frames::headers(stream)
         .request("GET", "https://example.com/")
         .eos()
@@ -219,7 +220,9 @@ async fn a_request_with_such_a_field_is_refused_alone() {
         client.send_bytes(&frame(HEADERS, flags, 1, &bad)).await;
         client.recv_frame(frames::reset(1).protocol_error()).await;
         client.send_bytes(&frame(HEADERS, flags, 3, &request)).await;
-        client.recv_frame(frames::headers(3).response(200).eos()).await;
+        client
+            .recv_frame(frames::headers(3).response(200).eos())
+            .await;
     };
 
     let srv = async move {
