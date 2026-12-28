@@ -1029,6 +1029,7 @@ impl HeaderBlock {
 
         macro_rules! set_pseudo {
             ($field:ident, $val:expr) => {{
+                // VIPER-PATCH(h2-field-stream-error): the flag is the block's.
                 if reg {
                     tracing::trace!("load_hpack; header malformed -- pseudo not at head of block");
                     self.malformed = true;
@@ -1062,6 +1063,7 @@ impl HeaderBlock {
                 Field { name, value } => {
                     // Connection level header fields are not supported and must
                     // result in a protocol error.
+                    // VIPER-PATCH(h2-field-stream-error): the flag is the block's.
 
                     if name == header::CONNECTION
                         || name == header::TRANSFER_ENCODING
@@ -1104,9 +1106,17 @@ impl HeaderBlock {
                 Status(v) => set_pseudo!(status, v),
                 // VIPER-PATCH(h2-field-stream-error): a field HTTP does not
                 // allow makes the message malformed (RFC 9113 section 8.2.1).
-                Unreadable { .. } => {
+                // It counts toward the list's limit, so a server cannot have
+                // one long entry read again without end.
+                Unreadable { name, value } => {
                     tracing::trace!("load_hpack; header malformed -- unreadable field");
                     self.malformed = true;
+                    let header_size = decoded_header_size(name.len(), value.len());
+                    headers_size += header_size;
+                    self.field_size += header_size;
+                    if check_size!().is_break() {
+                        return ControlFlow::Break(());
+                    }
                 }
             }
 

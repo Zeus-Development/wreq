@@ -71,11 +71,9 @@ impl Header<Option<HeaderName>> {
 
 impl Header {
     pub fn new(name: Bytes, value: Bytes) -> Result<Header, DecoderError> {
-        if name.is_empty() {
-            return Err(DecoderError::NeedMore(NeedMore::UnexpectedEndOfStream));
-        }
-        // VIPER-PATCH(h2-field-stream-error): a name or value HTTP does not allow is
-        // the message's fault, not the compression's (RFC 9113 section 8.1.1).
+        // VIPER-PATCH(h2-field-stream-error): a name or value HTTP does not
+        // allow, an empty name among them, is the message's fault, not the
+        // compression's (RFC 9113 section 8.1.1).
         match Header::read(&name, &value) {
             Ok(header) => Ok(header),
             Err(_) => Ok(Header::unreadable(&name, &value)),
@@ -94,6 +92,9 @@ impl Header {
     // VIPER-PATCH(h2-field-stream-error): the reading `new` did, of borrowed
     // bytes.
     fn read(name: &Bytes, value: &Bytes) -> Result<Header, DecoderError> {
+        if name.is_empty() {
+            return Err(DecoderError::NeedMore(NeedMore::UnexpectedEndOfStream));
+        }
         if name[0] == b':' {
             match &name[1..] {
                 b"authority" => {

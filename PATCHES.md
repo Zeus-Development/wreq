@@ -174,11 +174,16 @@ a field that may protect it.
 With the patch the decoder hands on such a field as
 `hpack::Header::Unreadable`, with its bytes as received, and
 `HeaderBlock::load` marks the message malformed: a control character other
-than tab in the value, a name that is not valid (an uppercase letter among
-them), and an unknown or unreadable pseudo-header. Such a field enters the
+than tab in the value, a name that is not valid (an empty one or an
+uppercase letter among them), and an unknown or unreadable pseudo-header. Such a field enters the
 dynamic table like any other when its representation says so. Were it left
 out, each later index of the connection would name another entry than the
 peer's.
+
+Such a field counts toward the header list's limit like any other. Two
+GOAWAYs (`ENHANCE_YOUR_CALM`) are unchanged: at four times that limit, and
+once the client has reset more streams than
+`max_local_error_reset_streams` allows (1,024 by default).
 
 A malformed message whose block goes on in CONTINUATION frames is now read
 to the block's end before its stream is reset. Before, the reset came with

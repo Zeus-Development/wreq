@@ -53,6 +53,9 @@ async fn each_field_http_does_not_allow_fails_its_stream_alone() {
     malformed.extend([
         indexed(b"set-cookie", b"a=\x01"),
         indexed(b"content-length", b"5\x01"),
+        indexed(b"", b"1"),
+        // The name of the empty-named entry before it, by index.
+        vec![0x7e, 1, b'1'],
         indexed(b"X-Upper", b"1"),
         indexed(b"x\x01bad", b"1"),
         indexed(b":unknown", b"1"),
@@ -201,6 +204,43 @@ async fn a_malformed_field_before_a_continuation_fails_its_stream_alone() {
         let (response, _) = client.send_request(get(), true).unwrap();
         let response = conn.drive(response).await.expect("response");
         assert_eq!(response.headers()["x-ok"], "1");
+    };
+
+    join(srv, client).await;
+}
+
+#[tokio::test]
+async fn such_fields_count_toward_the_header_lists_limit() {
+    h2_support::trace_init!();
+    let (io, mut srv) = mock::new();
+
+    let srv = async move {
+        let settings = srv.assert_client_handshake().await;
+        assert_frame_eq(settings, frames::settings().max_header_list_size(64));
+        srv.recv_frame(asked(1)).await;
+        // One entry of 40 bytes, then its name again and again by index over
+        // two frames: more than four times the limit in all.
+        let again = [0x7e, 3, b'a', 1, b'b'];
+        let block = [&[OK][..], &indexed(b"x-bad", b"a\x01b"), &again, &again].concat();
+        srv.send_bytes(&frame(HEADERS, 0, 1, &block)).await;
+        let block = again.repeat(4);
+        srv.send_bytes(&frame(CONTINUATION, END_HEADERS, 1, &block))
+            .await;
+        srv.recv_frame(frames::go_away(0).calm().data("header_list_way_too_large"))
+            .await;
+    };
+
+    let client = async move {
+        let (mut client, mut conn) = client::Builder::new()
+            .max_header_list_size(64)
+            .handshake::<_, Bytes>(io)
+            .await
+            .expect("handshake");
+        let (response, _) = client.send_request(get(), true).unwrap();
+        let error = conn.drive(response).await.expect_err("too large");
+        assert_eq!(error.reason(), Some(Reason::ENHANCE_YOUR_CALM));
+        // The connection's GOAWAY goes out.
+        let _ = conn.await;
     };
 
     join(srv, client).await;
