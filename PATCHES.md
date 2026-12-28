@@ -75,7 +75,7 @@ for byte. The upstream commit stays the source of record. Verified on
 | `h2-stream-priority` | each request's HEADERS frame carries its own RFC 9113 section 5.3.2 priority, chosen by the request's RFC 9218 urgency: a weight per urgency, an exclusive flag and a parent rule, in place of the one priority a connection gave every request | `adr:net-h2-priority-order` | fork: `tests/h2-tests/tests/viper_urgency_priorities.rs`; Viper: `viper-net::h2_priority urgency_priorities_set_each_headers_priority_and_parent` | MIT (Viper's own change) | candidate; never offered without the owner's approval |
 | `h2-open-at-slot` | under `urgency_priorities`, a request waits with its caller for a free slot under the server's SETTINGS_MAX_CONCURRENT_STREAMS (RFC 9113 section 5.1.2), so it gets its stream id only then and the caller may hand over its most urgent one first, and each request's HEADERS priority (`h2-stream-priority`) is chosen when the frame is written, from the streams then open | `adr:net-h2-limit-order`, `adr:net-h2-pending-parent` (closed by it) | fork: `tests/h2-tests/tests/viper_open_at_slot.rs`; Viper: `viper-net::h2_priority at_the_limit_the_most_urgent_request_takes_the_free_slot_on_the_streams_then_open` | MIT (Viper's own change) | candidate; never offered without the owner's approval |
 | `retire-quiet` | a client may retire a connection (`SendRequest::retire_handle`, a `Retire` that holds no reference to it): once no stream is open and no handle is left, a retired connection closes its transport without a GOAWAY frame, and streams open when it was retired go on to their end; a connection not retired still closes with a GOAWAY (`NO_ERROR`, RFC 9113 section 6.8) | none | fork: `tests/h2-tests/tests/viper_retire_quiet.rs`; Viper: `viper-net::retire a_retired_idle_h2_connection_closes_without_a_goaway` | MIT (Viper's own change) | candidate; never offered without the owner's approval |
-| `h2-field-drop` | a response's or a trailer's field whose value has a control character other than NUL, CR and LF is dropped alone (RFC 9110 section 5.5), and a field that makes the message malformed (RFC 9113 section 8.2.1) fails its stream with `PROTOCOL_ERROR`, where either was an HPACK error that ended the connection; the dynamic table keeps such a field's entry (RFC 7541 section 2.3.2) | none | fork: `tests/h2-tests/tests/viper_field_drop.rs`; Viper: `viper-net::h2_fields a_control_character_drops_its_field_and_its_connection_lives` | MIT (Viper's own change) | candidate; never offered without the owner's approval |
+| `h2-field-stream-error` | a field that decompresses but that HTTP does not allow makes its message malformed and fails its stream with `PROTOCOL_ERROR` (RFC 9113 sections 8.1.1 and 8.2.1), where it was an HPACK error that ended the connection; the dynamic table keeps the field's entry (RFC 7541 section 2.3.2), and a malformed header block is read to its end over CONTINUATION frames | none | fork: `tests/h2-tests/tests/viper_field_stream_error.rs`; Viper: `viper-net::h2_fields a_field_http_does_not_allow_fails_its_request_and_not_its_sibling` | MIT (Viper's own change) | candidate; never offered without the owner's approval |
 
 ## h2-stream-priority
 
@@ -158,7 +158,7 @@ closing (its transport flushed and shut down) instead of queueing a GOAWAY.
 A connection that was not retired closes as before, with its GOAWAY. A
 `Retire` of a connection that is gone does nothing.
 
-## h2-field-drop
+## h2-field-stream-error
 
 http2 reads a field into `http`'s `HeaderName` and `HeaderValue` while it
 decodes the header block, and took a name or value those refuse for an
@@ -167,25 +167,18 @@ RFC 9113 separates the two. A block that does not decompress is a
 connection error (section 4.3); a field that decompresses but is not
 allowed makes its message malformed, a stream error (sections 8.1.1 and
 8.2.1). A control character other than NUL, CR and LF is not on section
-8.2.1's list, and RFC 9110 section 5.5 leaves it to the recipient.
+8.2.1's list, but RFC 9110 section 5.5 calls it invalid, and `HeaderValue`
+cannot hold it: the message fails with the others rather than go on without
+a field that may protect it.
 
 With the patch the decoder hands on such a field as
 `hpack::Header::Unreadable`, with its bytes as received, and
-`HeaderBlock::load` judges it:
-
-- in a response or a trailer section, a field with a valid name and a value
-  whose only fault is such a control character is dropped, and the message
-  goes on. `HeaderValue` cannot hold the value, so it is not kept;
-- every other one makes the message malformed: a NUL, CR or LF in the
-  value, a name that is not valid (an uppercase letter among them), an
-  unknown or unreadable pseudo-header, a `content-length` or a
-  connection-specific field, and any such field in a request, whose
-  recipient must not act on less than it was sent.
-
-Such a field enters the dynamic table like any other when its
-representation says so. Were it left out, each later index of the
-connection would name another entry than the peer's. It counts toward the
-header list's limits.
+`HeaderBlock::load` marks the message malformed: a control character other
+than tab in the value, a name that is not valid (an uppercase letter among
+them), and an unknown or unreadable pseudo-header. Such a field enters the
+dynamic table like any other when its representation says so. Were it left
+out, each later index of the connection would name another entry than the
+peer's.
 
 A malformed message whose block goes on in CONTINUATION frames is now read
 to the block's end before its stream is reset. Before, the reset came with
@@ -221,4 +214,4 @@ forgotten.
 | WREQ-FORK-4 | the last commit of this range | the branch, the base and the patch `h2-stream-priority` |
 | HTTP2-LAZY-STREAM-IDS-1 | the last commit of this range | the patch `h2-open-at-slot` |
 | NET-CERT-VERIFIER-FLUSH-1 | the last commit of this range | the patch `retire-quiet` |
-| NET-H2-HEADER-CTL-1 | the last commit of this range | the patch `h2-field-drop` |
+| NET-H2-HEADER-CTL-1 | the last commit of this range | the patch `h2-field-stream-error` |

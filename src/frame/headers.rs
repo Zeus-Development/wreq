@@ -202,7 +202,7 @@ struct HeaderBlock {
     /// Set to true if decoding went over the max header list size.
     is_over_size: bool,
 
-    // VIPER-PATCH(h2-field-drop)
+    // VIPER-PATCH(h2-field-stream-error)
     /// Set to true once a field made the message malformed, and kept over
     /// its CONTINUATION frames: the block is still decoded to its end.
     malformed: bool,
@@ -235,7 +235,7 @@ impl Headers {
                 field_size: calculate_headermap_size(&fields),
                 fields,
                 is_over_size: false,
-                malformed: false, // VIPER-PATCH(h2-field-drop)
+                malformed: false, // VIPER-PATCH(h2-field-stream-error)
                 pseudo,
             },
             flags: HeadersFlag::default(),
@@ -253,7 +253,7 @@ impl Headers {
                 field_size: calculate_headermap_size(&fields),
                 fields,
                 is_over_size: false,
-                malformed: false, // VIPER-PATCH(h2-field-drop)
+                malformed: false, // VIPER-PATCH(h2-field-stream-error)
                 pseudo: Pseudo::default(),
             },
             flags,
@@ -319,7 +319,7 @@ impl Headers {
                 fields: HeaderMap::new(),
                 field_size: 0,
                 is_over_size: false,
-                malformed: false, // VIPER-PATCH(h2-field-drop)
+                malformed: false, // VIPER-PATCH(h2-field-stream-error)
                 pseudo: Pseudo::default(),
             },
             flags,
@@ -498,7 +498,7 @@ impl PushPromise {
                 field_size: calculate_headermap_size(&fields),
                 fields,
                 is_over_size: false,
-                malformed: false, // VIPER-PATCH(h2-field-drop)
+                malformed: false, // VIPER-PATCH(h2-field-stream-error)
                 pseudo,
             },
             promised_id,
@@ -590,7 +590,7 @@ impl PushPromise {
                 fields: HeaderMap::new(),
                 field_size: 0,
                 is_over_size: false,
-                malformed: false, // VIPER-PATCH(h2-field-drop)
+                malformed: false, // VIPER-PATCH(h2-field-stream-error)
                 pseudo: Pseudo::default(),
             },
             promised_id,
@@ -996,25 +996,6 @@ impl fmt::Debug for PushPromiseFlag {
 
 // ===== HeaderBlock =====
 
-// VIPER-PATCH(h2-field-drop)
-/// Whether a field that cannot be read may be dropped alone: its name is
-/// valid and names neither the message's length nor a connection-specific
-/// field (RFC 9113 sections 8.1.1 and 8.2.2), and its value has no NUL, CR or
-/// LF (section 8.2.1).
-fn may_drop(name: &[u8], value: &[u8]) -> bool {
-    const KEPT_WHOLE: [&str; 7] = [
-        "content-length",
-        "connection",
-        "transfer-encoding",
-        "upgrade",
-        "keep-alive",
-        "proxy-connection",
-        "te",
-    ];
-    HeaderName::from_lowercase(name).map_or(false, |name| !KEPT_WHOLE.contains(&name.as_str()))
-        && !value.iter().any(|b| matches!(b, 0 | b'\r' | b'\n'))
-}
-
 impl HeaderBlock {
     fn load(
         &mut self,
@@ -1022,9 +1003,9 @@ impl HeaderBlock {
         max_header_list_size: usize,
         decoder: &mut hpack::Decoder,
     ) -> Result<(), Error> {
-        // VIPER-PATCH(h2-field-drop): a dropped field counts as one read, and
-        // `self.malformed` replaces a flag of this call alone.
-        let mut reg = self.field_size > 0;
+        let mut reg = !self.fields.is_empty();
+        // VIPER-PATCH(h2-field-stream-error): `self.malformed` replaces a flag
+        // of this call alone.
         let mut header_list_way_too_large = false;
         let mut headers_size = self.calculate_header_list_size();
         let max_header_list_abuse_size =
@@ -1121,23 +1102,11 @@ impl HeaderBlock {
                 Path(v) => set_pseudo!(path, v),
                 Protocol(v) => set_pseudo!(protocol, v),
                 Status(v) => set_pseudo!(status, v),
-                // VIPER-PATCH(h2-field-drop): a response's or a trailer's
-                // field with a control character other than NUL, CR and LF is
-                // dropped (RFC 9110 section 5.5); any other field that cannot
-                // be read, and any in a request, makes the message malformed
-                // (RFC 9113 section 8.2.1). It counts toward the limits.
-                Unreadable { name, value } => {
-                    reg = true;
-                    let header_size = decoded_header_size(name.len(), value.len());
-                    headers_size += header_size;
-                    self.field_size += header_size;
-                    if check_size!().is_break() {
-                        return ControlFlow::Break(());
-                    }
-                    if self.pseudo.method.is_some() || !may_drop(&name, &value) {
-                        tracing::trace!("load_hpack; header malformed -- unreadable field");
-                        self.malformed = true;
-                    }
+                // VIPER-PATCH(h2-field-stream-error): a field HTTP does not
+                // allow makes the message malformed (RFC 9113 section 8.2.1).
+                Unreadable { .. } => {
+                    tracing::trace!("load_hpack; header malformed -- unreadable field");
+                    self.malformed = true;
                 }
             }
 

@@ -17,7 +17,7 @@ pub enum Header<T = HeaderName> {
     Path(BytesStr),
     Protocol(Protocol),
     Status(StatusCode),
-    // VIPER-PATCH(h2-field-drop): a field HPACK decoded whose name or value
+    // VIPER-PATCH(h2-field-stream-error): a field HPACK decoded whose name or value
     // HTTP does not allow, as received. It is an entry like any other (RFC
     // 7541 section 2.3.2), so the dynamic table stays the peer's; what the
     // message makes of it is `HeaderBlock::load`'s.
@@ -34,7 +34,7 @@ pub enum Name<'a> {
     Path,
     Protocol,
     Status,
-    // VIPER-PATCH(h2-field-drop): the name of an `Unreadable` field.
+    // VIPER-PATCH(h2-field-stream-error): the name of an `Unreadable` field.
     Unreadable(&'a Bytes),
 }
 
@@ -63,7 +63,7 @@ impl Header<Option<HeaderName>> {
             Path(v) => Path(v),
             Protocol(v) => Protocol(v),
             Status(v) => Status(v),
-            // VIPER-PATCH(h2-field-drop)
+            // VIPER-PATCH(h2-field-stream-error)
             Unreadable { name, value } => Unreadable { name, value },
         })
     }
@@ -74,7 +74,7 @@ impl Header {
         if name.is_empty() {
             return Err(DecoderError::NeedMore(NeedMore::UnexpectedEndOfStream));
         }
-        // VIPER-PATCH(h2-field-drop): a name or value HTTP does not allow is
+        // VIPER-PATCH(h2-field-stream-error): a name or value HTTP does not allow is
         // the message's fault, not the compression's (RFC 9113 section 8.1.1).
         match Header::read(&name, &value) {
             Ok(header) => Ok(header),
@@ -82,7 +82,7 @@ impl Header {
         }
     }
 
-    // VIPER-PATCH(h2-field-drop): the reading `new` did, of borrowed bytes.
+    // VIPER-PATCH(h2-field-stream-error): the reading `new` did, of borrowed bytes.
     fn read(name: &Bytes, value: &Bytes) -> Result<Header, DecoderError> {
         if name[0] == b':' {
             match &name[1..] {
@@ -133,7 +133,7 @@ impl Header {
             Header::Path(ref v) => 32 + 5 + v.len(),
             Header::Protocol(ref v) => 32 + 9 + v.as_str().len(),
             Header::Status(_) => 32 + 7 + 3,
-            // VIPER-PATCH(h2-field-drop)
+            // VIPER-PATCH(h2-field-stream-error)
             Header::Unreadable {
                 ref name,
                 ref value,
@@ -151,7 +151,7 @@ impl Header {
             Header::Path(..) => Name::Path,
             Header::Protocol(..) => Name::Protocol,
             Header::Status(..) => Name::Status,
-            // VIPER-PATCH(h2-field-drop)
+            // VIPER-PATCH(h2-field-stream-error)
             Header::Unreadable { ref name, .. } => Name::Unreadable(name),
         }
     }
@@ -165,7 +165,7 @@ impl Header {
             Header::Path(ref v) => v.as_ref(),
             Header::Protocol(ref v) => v.as_ref(),
             Header::Status(ref v) => v.as_str().as_ref(),
-            // VIPER-PATCH(h2-field-drop)
+            // VIPER-PATCH(h2-field-stream-error)
             Header::Unreadable { ref value, .. } => value.as_ref(),
         }
     }
@@ -203,7 +203,7 @@ impl Header {
                 Header::Status(ref b) => a == b,
                 _ => false,
             },
-            // VIPER-PATCH(h2-field-drop)
+            // VIPER-PATCH(h2-field-stream-error)
             Header::Unreadable { ref value, .. } => value.as_ref() == other.value_slice(),
         }
     }
@@ -252,7 +252,7 @@ impl From<Header> for Header<Option<HeaderName>> {
             Header::Path(v) => Header::Path(v),
             Header::Protocol(v) => Header::Protocol(v),
             Header::Status(v) => Header::Status(v),
-            // VIPER-PATCH(h2-field-drop)
+            // VIPER-PATCH(h2-field-stream-error)
             Header::Unreadable { name, value } => Header::Unreadable { name, value },
         }
     }
@@ -260,7 +260,7 @@ impl From<Header> for Header<Option<HeaderName>> {
 
 impl<'a> Name<'a> {
     pub fn into_entry(self, value: Bytes) -> Result<Header, DecoderError> {
-        // VIPER-PATCH(h2-field-drop): as in `Header::new`.
+        // VIPER-PATCH(h2-field-stream-error): as in `Header::new`.
         match self.read_entry(&value) {
             Ok(header) => Ok(header),
             Err(_) => Ok(Header::Unreadable {
@@ -270,7 +270,7 @@ impl<'a> Name<'a> {
         }
     }
 
-    // VIPER-PATCH(h2-field-drop): the reading `into_entry` did, of borrowed
+    // VIPER-PATCH(h2-field-stream-error): the reading `into_entry` did, of borrowed
     // bytes; a name kept from an `Unreadable` field may go with a good value.
     fn read_entry(&self, value: &Bytes) -> Result<Header, DecoderError> {
         match *self {
@@ -303,7 +303,7 @@ impl<'a> Name<'a> {
             Name::Path => b":path",
             Name::Protocol => b":protocol",
             Name::Status => b":status",
-            // VIPER-PATCH(h2-field-drop)
+            // VIPER-PATCH(h2-field-stream-error)
             Name::Unreadable(name) => name.as_ref(),
         }
     }
