@@ -84,8 +84,8 @@ async fn each_field_http_does_not_allow_fails_its_stream_alone() {
         for i in 0..count {
             let (response, _) = client.send_request(get(), true).unwrap();
             let error = conn.drive(response).await.expect_err("malformed");
-            assert_eq!(error.reason(), Some(Reason::PROTOCOL_ERROR), "{i}");
-            assert!(!error.is_go_away(), "{i}");
+            assert_eq!(error.reason(), Some(Reason::PROTOCOL_ERROR), "{}", i);
+            assert!(!error.is_go_away(), "{}", i);
         }
         let (response, _) = client.send_request(get(), true).unwrap();
         let response = conn.drive(response).await.expect("response");
@@ -132,8 +132,8 @@ async fn such_a_field_keeps_its_place_in_the_table() {
         let (response, _) = client.send_request(get(), true).unwrap();
         let error = conn.drive(response).await.expect_err("third");
         assert_eq!(error.reason(), Some(Reason::PROTOCOL_ERROR));
-        // Its reset goes out.
-        conn.drive(idle_ms(1)).await;
+        // Its reset goes out; then the server closes.
+        let _ = conn.await;
     };
 
     join(srv, client).await;
