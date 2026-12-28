@@ -267,6 +267,8 @@ impl Builder {
             h1_parser_config
         };
         conn.set_h1_parser_config(h1_parser_config);
+        // VIPER-PATCH(head-field-drop): the fields that are never dropped.
+        conn.set_h1_required_fields(self.opts.required_fields_in_responses);
 
         // Set the h1 write strategy
         if let Some(writev) = self.opts.h1_writev {

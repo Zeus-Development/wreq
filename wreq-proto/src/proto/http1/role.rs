@@ -167,9 +167,10 @@ impl Http1Transaction for Client {
                     Ok(httparse::Status::Complete(len)) => {
                         trace!("Response.parse Complete({})", len);
                         // VIPER-PATCH(head-field-drop): a line whose loss could
-                        // move the end of the message fails the head.
+                        // move the message's end, or that gives a field the
+                        // caller requires, fails the head.
                         let folds = config.obsolete_multiline_headers_in_responses_are_allowed();
-                        if lenient && framing_in_doubt(&bytes[..len], folds) {
+                        if lenient && unsafe_to_drop(&bytes[..len], folds, ctx.h1_required_fields) {
                             return Err(Parse::Header(crate::error::Header::Token));
                         }
                         let status = StatusCode::from_u16(res.code.unwrap())?;
@@ -683,11 +684,13 @@ fn set_content_length(headers: &mut HeaderMap, len: u64) -> Encoder {
 // when `ignore_invalid_headers_in_responses` is set. RFC 9112 section 6 takes
 // the message's end from Content-Length and Transfer-Encoding, so losing one
 // of those, or a folded line (section 5.2) that may belong to one, would let
-// two recipients disagree on where the next response starts.
+// two recipients disagree on where the next response starts. `required` names
+// the fields the caller never goes on without.
 /// Whether `head`, a complete response head, has a dropped line that names a
-/// framing field, or a line that starts with whitespace while `folds` (the
-/// caller's leave for obsolete line folding) is unset.
-fn framing_in_doubt(head: &[u8], folds: bool) -> bool {
+/// framing field or gives a `required` one, or a line that starts with
+/// whitespace while `folds` (the caller's leave for obsolete line folding) is
+/// unset.
+fn unsafe_to_drop(head: &[u8], folds: bool, required: &[&str]) -> bool {
     const FRAMING: [&[u8]; 2] = [b"content-length", b"transfer-encoding"];
     let lines = head
         .split(|b| *b == b'\n')
@@ -710,7 +713,9 @@ fn framing_in_doubt(head: &[u8], folds: bool) -> bool {
             name.windows(field.len())
                 .any(|part| part.eq_ignore_ascii_case(field))
         };
-        if !kept && FRAMING.into_iter().any(names) {
+        let gives = |field: &&str| name.trim_ascii().eq_ignore_ascii_case(field.as_bytes());
+        let needed = colon.is_some() && required.iter().any(gives);
+        if !kept && (needed || FRAMING.into_iter().any(names)) {
             return true;
         }
     }
@@ -800,6 +805,8 @@ mod viper_patch_tests {
             req_method: &mut method,
             h1_parser_config: &Default::default(),
             h1_max_headers: max_headers,
+            // VIPER-PATCH(head-field-drop): no required field.
+            h1_required_fields: &[],
             h09_responses: false,
             on_informational: &mut informational,
         };
@@ -855,6 +862,8 @@ mod viper_content_length_tests {
             req_method: &mut method,
             h1_parser_config: &Default::default(),
             h1_max_headers: None,
+            // VIPER-PATCH(head-field-drop): no required field.
+            h1_required_fields: &[],
             h09_responses: false,
             on_informational: &mut informational,
         };
@@ -889,6 +898,13 @@ mod viper_content_length_tests {
 mod viper_head_field_drop_tests {
     use super::*;
 
+    const REQUIRED: [&str; 4] = [
+        "content-disposition",
+        "content-security-policy",
+        "content-type",
+        "x-frame-options",
+    ];
+
     /// The fields of a head of `lines`, or `None` when it is refused.
     fn fields(lines: &[u8], ignore: bool) -> Option<HeaderMap> {
         let mut buf = BytesMut::from(&b"HTTP/1.1 200 OK\r\n"[..]);
@@ -902,6 +918,7 @@ mod viper_head_field_drop_tests {
             req_method: &mut method,
             h1_parser_config: &config,
             h1_max_headers: None,
+            h1_required_fields: &REQUIRED,
             h09_responses: false,
             on_informational: &mut informational,
         };
@@ -972,6 +989,22 @@ mod viper_head_field_drop_tests {
     }
 
     #[test]
+    fn a_dropped_required_field_fails_the_head() {
+        for lines in [
+            &b"Content-Disposition: attachment; filename=\"a\x01.html\"\r\n"[..],
+            b"content-security-policy: default-src 'none'; report-uri /\x01\r\n",
+            b"Content-Type: text/plain; name=\x7f\r\n",
+            b"X-Frame-Options : DENY\r\n",
+        ] {
+            assert!(fields(lines, true).is_none(), "{lines:?}");
+        }
+        let lines = b"x-content-type: \x01\r\ncontent-type: text/plain\r\n";
+        let kept = fields(lines, true).expect("another field is dropped alone");
+        assert_eq!(kept["content-type"], "text/plain");
+        assert_eq!(kept.len(), 2);
+    }
+
+    #[test]
     fn an_incomplete_head_waits_for_the_rest() {
         let mut buf = BytesMut::from(&b"HTTP/1.1 200 OK\r\nx-bad: \x01\r\nx-"[..]);
         let (mut cached, mut method, mut informational) = (None, Some(Method::GET), None);
@@ -982,6 +1015,7 @@ mod viper_head_field_drop_tests {
             req_method: &mut method,
             h1_parser_config: &config,
             h1_max_headers: None,
+            h1_required_fields: &REQUIRED,
             h09_responses: false,
             on_informational: &mut informational,
         };

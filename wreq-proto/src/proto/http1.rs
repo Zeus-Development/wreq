@@ -55,6 +55,8 @@ pub(crate) struct ParseContext<'a> {
     req_method: &'a mut Option<Method>,
     h1_parser_config: &'a ParserConfig,
     h1_max_headers: Option<usize>,
+    // VIPER-PATCH(head-field-drop): `Http1Options::required_fields_in_responses`.
+    h1_required_fields: &'static [&'static str],
     h09_responses: bool,
     on_informational: &'a mut Option<OnInformational>,
 }
@@ -119,6 +121,11 @@ pub struct Http1Options {
 
     /// Whether to ignore invalid headers in HTTP/1 responses.
     pub ignore_invalid_headers_in_responses: bool,
+
+    // VIPER-PATCH(head-field-drop): the fields that are never dropped.
+    /// The fields whose invalid line fails an HTTP/1 response that ignores
+    /// invalid headers.
+    pub required_fields_in_responses: &'static [&'static str],
 
     /// Whether to allow spaces after header names in HTTP/1 responses.
     pub allow_spaces_after_header_name_in_responses: bool,
@@ -239,6 +246,18 @@ impl Http1OptionsBuilder {
     #[inline]
     pub fn ignore_invalid_headers_in_responses(mut self, enabled: bool) -> Self {
         self.opts.ignore_invalid_headers_in_responses = enabled;
+        self
+    }
+
+    // VIPER-PATCH(head-field-drop): the fields that are never dropped.
+    /// Set the names (in any case) of the fields whose invalid line fails the
+    /// response, while [`Self::ignore_invalid_headers_in_responses`] drops
+    /// the invalid lines of every other field.
+    ///
+    /// Default is none.
+    #[inline]
+    pub fn required_fields_in_responses(mut self, names: &'static [&'static str]) -> Self {
+        self.opts.required_fields_in_responses = names;
         self
     }
 

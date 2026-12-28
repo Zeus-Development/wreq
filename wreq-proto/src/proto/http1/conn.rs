@@ -56,6 +56,8 @@ where
                 method: None,
                 h1_parser_config: ParserConfig::default(),
                 h1_max_headers: None,
+                // VIPER-PATCH(head-field-drop): none until set.
+                h1_required_fields: &[],
                 h09_responses: false,
                 on_informational: None,
                 notify_read: false,
@@ -94,6 +96,12 @@ where
     #[inline]
     pub(crate) fn set_h1_parser_config(&mut self, parser_config: ParserConfig) {
         self.state.h1_parser_config = parser_config;
+    }
+
+    // VIPER-PATCH(head-field-drop): `Http1Options::required_fields_in_responses`.
+    #[inline]
+    pub(crate) fn set_h1_required_fields(&mut self, names: &'static [&'static str]) {
+        self.state.h1_required_fields = names;
     }
 
     #[inline]
@@ -176,6 +184,8 @@ where
                 req_method: &mut self.state.method,
                 h1_parser_config: &self.state.h1_parser_config,
                 h1_max_headers: self.state.h1_max_headers,
+                // VIPER-PATCH(head-field-drop): as set.
+                h1_required_fields: self.state.h1_required_fields,
                 h09_responses: self.state.h09_responses,
                 on_informational: &mut self.state.on_informational,
             },
@@ -817,6 +827,8 @@ struct State {
     method: Option<Method>,
     h1_parser_config: ParserConfig,
     h1_max_headers: Option<usize>,
+    // VIPER-PATCH(head-field-drop): `Http1Options::required_fields_in_responses`.
+    h1_required_fields: &'static [&'static str],
     h09_responses: bool,
     /// If set, called with each 1xx informational response received for
     /// the current request. MUST be unset after a non-1xx response is

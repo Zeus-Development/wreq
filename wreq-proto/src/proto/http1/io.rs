@@ -189,6 +189,8 @@ where
                     req_method: parse_ctx.req_method,
                     h1_parser_config: parse_ctx.h1_parser_config,
                     h1_max_headers: parse_ctx.h1_max_headers,
+                    // VIPER-PATCH(head-field-drop): as given.
+                    h1_required_fields: parse_ctx.h1_required_fields,
                     h09_responses: parse_ctx.h09_responses,
                     on_informational: parse_ctx.on_informational,
                 },
@@ -672,6 +674,8 @@ mod tests {
                 req_method: &mut None,
                 h1_parser_config: &Default::default(),
                 h1_max_headers: None,
+                // VIPER-PATCH(head-field-drop): no required field.
+                h1_required_fields: &[],
                 h09_responses: false,
                 on_informational: &mut None,
             };
