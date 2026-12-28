@@ -202,6 +202,11 @@ struct HeaderBlock {
     /// Set to true if decoding went over the max header list size.
     is_over_size: bool,
 
+    // VIPER-PATCH(h2-field-stream-error)
+    /// Set to true once a field made the message malformed, and kept over
+    /// its CONTINUATION frames: the block is still decoded to its end.
+    malformed: bool,
+
     /// Pseudo headers, these are broken out as they must be sent as part of the
     /// headers frame.
     pseudo: Pseudo,
@@ -230,6 +235,7 @@ impl Headers {
                 field_size: calculate_headermap_size(&fields),
                 fields,
                 is_over_size: false,
+                malformed: false, // VIPER-PATCH(h2-field-stream-error)
                 pseudo,
             },
             flags: HeadersFlag::default(),
@@ -247,6 +253,7 @@ impl Headers {
                 field_size: calculate_headermap_size(&fields),
                 fields,
                 is_over_size: false,
+                malformed: false, // VIPER-PATCH(h2-field-stream-error)
                 pseudo: Pseudo::default(),
             },
             flags,
@@ -312,6 +319,7 @@ impl Headers {
                 fields: HeaderMap::new(),
                 field_size: 0,
                 is_over_size: false,
+                malformed: false, // VIPER-PATCH(h2-field-stream-error)
                 pseudo: Pseudo::default(),
             },
             flags,
@@ -490,6 +498,7 @@ impl PushPromise {
                 field_size: calculate_headermap_size(&fields),
                 fields,
                 is_over_size: false,
+                malformed: false, // VIPER-PATCH(h2-field-stream-error)
                 pseudo,
             },
             promised_id,
@@ -581,6 +590,7 @@ impl PushPromise {
                 fields: HeaderMap::new(),
                 field_size: 0,
                 is_over_size: false,
+                malformed: false, // VIPER-PATCH(h2-field-stream-error)
                 pseudo: Pseudo::default(),
             },
             promised_id,
@@ -994,7 +1004,8 @@ impl HeaderBlock {
         decoder: &mut hpack::Decoder,
     ) -> Result<(), Error> {
         let mut reg = !self.fields.is_empty();
-        let mut malformed = false;
+        // VIPER-PATCH(h2-field-stream-error): `self.malformed` replaces a flag
+        // of this call alone.
         let mut header_list_way_too_large = false;
         let mut headers_size = self.calculate_header_list_size();
         let max_header_list_abuse_size =
@@ -1020,10 +1031,10 @@ impl HeaderBlock {
             ($field:ident, $val:expr) => {{
                 if reg {
                     tracing::trace!("load_hpack; header malformed -- pseudo not at head of block");
-                    malformed = true;
+                    self.malformed = true;
                 } else if self.pseudo.$field.is_some() {
                     tracing::trace!("load_hpack; header malformed -- repeated pseudo");
-                    malformed = true;
+                    self.malformed = true;
                 } else {
                     let __val = $val;
                     headers_size +=
@@ -1059,13 +1070,13 @@ impl HeaderBlock {
                         || name == "proxy-connection"
                     {
                         tracing::trace!("load_hpack; connection level header");
-                        malformed = true;
+                        self.malformed = true;
                     } else if name == header::TE && value != "trailers" {
                         tracing::trace!(
                             "load_hpack; TE header not set to trailers; val={:?}",
                             value
                         );
-                        malformed = true;
+                        self.malformed = true;
                     } else {
                         reg = true;
 
@@ -1091,6 +1102,12 @@ impl HeaderBlock {
                 Path(v) => set_pseudo!(path, v),
                 Protocol(v) => set_pseudo!(protocol, v),
                 Status(v) => set_pseudo!(status, v),
+                // VIPER-PATCH(h2-field-stream-error): a field HTTP does not
+                // allow makes the message malformed (RFC 9113 section 8.2.1).
+                Unreadable { .. } => {
+                    tracing::trace!("load_hpack; header malformed -- unreadable field");
+                    self.malformed = true;
+                }
             }
 
             ControlFlow::Continue(())
@@ -1109,7 +1126,7 @@ impl HeaderBlock {
             return Err(Error::HeaderListWayTooLarge);
         }
 
-        if malformed {
+        if self.malformed {
             tracing::trace!("malformed message");
             return Err(Error::MalformedMessage);
         }
