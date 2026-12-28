@@ -163,11 +163,7 @@ impl Http1Transaction for Client {
                 if !lenient {
                     config.ignore_invalid_headers_in_responses(false);
                 }
-                match config.parse_response_with_uninit_headers(
-                    &mut res,
-                    bytes,
-                    &mut headers,
-                ) {
+                match config.parse_response_with_uninit_headers(&mut res, bytes, &mut headers) {
                     Ok(httparse::Status::Complete(len)) => {
                         trace!("Response.parse Complete({})", len);
                         // VIPER-PATCH(head-field-drop): a line whose loss could
