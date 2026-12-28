@@ -139,6 +139,8 @@ fn key_str(e: &Header) -> &str {
         Header::Path(..) => ":path",
         Header::Protocol(..) => ":protocol",
         Header::Status(..) => ":status",
+        // VIPER-PATCH(h2-field-drop): no fixture has such a field.
+        Header::Unreadable { .. } => unreachable!(),
     }
 }
 
@@ -151,6 +153,8 @@ fn value_str(e: &Header) -> &str {
         Header::Path(ref v) => v,
         Header::Protocol(ref v) => v.as_str(),
         Header::Status(ref v) => v.as_str(),
+        // VIPER-PATCH(h2-field-drop)
+        Header::Unreadable { .. } => unreachable!(),
     }
 }
 
