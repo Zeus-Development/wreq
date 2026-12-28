@@ -79,6 +79,7 @@ other package, keeps its own version and is not built from this fork.
 | `h2-connect-refused-stream` | the HTTP/2 client hands the stream of a `CONNECT` the server answered with a status other than 200 to the caller in the response's extensions (`ext::RefusedConnect`), so a client can end its half with an empty `DATA` frame carrying `END_STREAM` when its request goes on, or reset it with `CANCEL` when nothing is left for the refused tunnel (RFC 9113 sections 5.1, 7 and 8.5); neither, the stream stays as before | none | fork: `tests/viper_h2_connect_refused_stream.rs`; Viper: `viper-net::proxy_h2 a_preconnects_407_stream_is_cancelled_and_a_requests_is_ended` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner's approval |
 | `h2-pipe-sent` | the HTTP/2 client pipes each request it sends at once (its body, its response or its error), even when http2's handle is not ready for another, so a request at the server's concurrent stream limit never waits for a free slot to send its body or to learn its connection ended (needed by http2's `h2-open-at-slot`) | `adr:net-h2-limit-order` (closed with it) | fork: `tests/viper_h2_pipe_sent.rs`; Viper: `viper-net::h2_priority a_connection_closing_at_the_limit_has_its_requests_sent_again` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner's approval |
 | `h2-retire` | an HTTP/2 client connection's `SendRequest::retire` retires it through http2's `retire-quiet` (branch `viper/http2-0.5.20`): requests already sent go on to their end, and once none is left and every handle is dropped the connection closes without a GOAWAY frame; a connection not retired keeps its GOAWAY (RFC 9113 section 6.8) | none | fork: `tests/viper_h2_retire.rs`; Viper: `viper-net::retire a_retired_idle_h2_connection_closes_without_a_goaway` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner's approval |
+| `head-field-drop` | with `ignore_invalid_headers_in_responses`, an HTTP/1 response head loses only the field lines the parser cannot read (a control character, no colon), and still fails for a line whose loss could move the message's end: one that names `Content-Length` or `Transfer-Encoding`, or a folded line the caller does not allow (RFC 9112 sections 5.2, 6 and 11.1) | none | fork: `src/proto/http1/role.rs` `viper_head_field_drop_tests`; Viper: `viper-net::head_fields a_control_character_drops_its_field_and_not_the_response` | Apache-2.0 (Viper's own change) | candidate; never offered without the owner's approval |
 
 ## header-count-growth
 
@@ -217,6 +218,20 @@ the connection's `Retire` before the client task starts, and each
 connection; `SendRequest::retire` passes it on. The workspace builds http2
 from that branch's `retire-quiet` commit.
 
+## head-field-drop
+
+The parser's `ignore_invalid_headers_in_responses` skips each field line it
+cannot read, and fails only for a NUL or a CR without its LF. It also skips
+the lines of a folded field, and a `Content-Length` or `Transfer-Encoding`
+that a stray byte damaged, so the message's end moved without an error. With
+the patch, `Client::parse` (`src/proto/http1/role.rs`) parses a head
+strictly first and reads it again with the caller's configuration only when
+that fails on a field; `framing_in_doubt` then fails the head when a skipped
+line names one of the two framing fields, or when a line starts with
+whitespace and the caller does not allow folding. A head without a bad line
+is parsed once, as before, and a caller that leaves the option off sees no
+difference.
+
 ## Rebase procedure
 
 1. A new wreq-proto release gets a new branch, `viper/wreq-proto-<version>`,
@@ -246,3 +261,4 @@ from that branch's `retire-quiet` commit.
 | HTTP2-LAZY-STREAM-IDS-1 | the last commit of this range | the patch `h2-pipe-sent`, and the workspace's http2 at the http2 branch's `h2-open-at-slot` |
 | NET-H2-PROXY-407-STREAM-KEPT-1 | the last commit of this range | the patch `h2-connect-refused-stream` (with `end`) |
 | NET-CERT-VERIFIER-FLUSH-1 | the last commit of this range | the patch `h2-retire`, and the workspace's http2 at the http2 branch's `retire-quiet` |
+| NET-HTTP1-HEAD-CTL-1 | the last commit of this range | the patch `head-field-drop` |

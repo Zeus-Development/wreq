@@ -131,6 +131,10 @@ impl Http1Transaction for Client {
         // more fields than the default slots; `None` until then.
         let mut grown = None;
 
+        // VIPER-PATCH(head-field-drop): whether a head failed on a field with
+        // the strict parser, so is parsed again as the caller configured it.
+        let mut lenient = false;
+
         // Loop to skip information status code headers (100 Continue, etc).
         loop {
             // VIPER-PATCH(header-count-growth): the grown slots, once needed.
@@ -153,13 +157,25 @@ impl Http1Transaction for Client {
 
                 let mut res = httparse::Response::new(&mut []);
                 let bytes = buf.as_ref();
-                match ctx.h1_parser_config.parse_response_with_uninit_headers(
+                // VIPER-PATCH(head-field-drop): the strict parser first, so only
+                // a head it refuses pays for the check of its dropped lines.
+                let mut config = ctx.h1_parser_config.clone();
+                if !lenient {
+                    config.ignore_invalid_headers_in_responses(false);
+                }
+                match config.parse_response_with_uninit_headers(
                     &mut res,
                     bytes,
                     &mut headers,
                 ) {
                     Ok(httparse::Status::Complete(len)) => {
                         trace!("Response.parse Complete({})", len);
+                        // VIPER-PATCH(head-field-drop): a line whose loss could
+                        // move the end of the message fails the head.
+                        let folds = config.obsolete_multiline_headers_in_responses_are_allowed();
+                        if lenient && framing_in_doubt(&bytes[..len], folds) {
+                            return Err(Parse::Header(crate::error::Header::Token));
+                        }
                         let status = StatusCode::from_u16(res.code.unwrap())?;
 
                         let reason = {
@@ -195,6 +211,18 @@ impl Http1Transaction for Client {
                     Err(httparse::Error::TooManyHeaders) if ctx.h1_max_headers.is_none() => {
                         let slots = grown.unwrap_or(DEFAULT_MAX_HEADERS);
                         grown = Some(grown_slots(slots, bytes.len()).ok_or(Parse::TooLarge)?);
+                        continue;
+                    }
+                    // VIPER-PATCH(head-field-drop): a field the strict parser
+                    // refuses; without `ignore_invalid_headers_in_responses`
+                    // the second parse fails the same way.
+                    Err(
+                        httparse::Error::HeaderName
+                        | httparse::Error::HeaderValue
+                        | httparse::Error::NewLine
+                        | httparse::Error::Token,
+                    ) if !lenient => {
+                        lenient = true;
                         continue;
                     }
                     Err(e) => return Err(e.into()),
@@ -655,6 +683,44 @@ fn set_content_length(headers: &mut HeaderMap, len: u64) -> Encoder {
     }
 }
 
+// VIPER-PATCH(head-field-drop): the parser drops a field line it cannot read
+// when `ignore_invalid_headers_in_responses` is set. RFC 9112 section 6 takes
+// the message's end from Content-Length and Transfer-Encoding, so losing one
+// of those, or a folded line (section 5.2) that may belong to one, would let
+// two recipients disagree on where the next response starts.
+/// Whether `head`, a complete response head, has a dropped line that names a
+/// framing field, or a line that starts with whitespace while `folds` (the
+/// caller's leave for obsolete line folding) is unset.
+fn framing_in_doubt(head: &[u8], folds: bool) -> bool {
+    const FRAMING: [&[u8]; 2] = [b"content-length", b"transfer-encoding"];
+    let lines = head
+        .split(|b| *b == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line));
+    // The empty lines a head may follow, then its status line.
+    let fields = lines.skip_while(|line| line.is_empty()).skip(1);
+    for line in fields {
+        if matches!(line.first(), Some(b' ' | b'\t')) {
+            if folds {
+                continue;
+            }
+            return true;
+        }
+        let colon = line.iter().position(|b| *b == b':');
+        let (name, value) = line.split_at(colon.unwrap_or(line.len()));
+        let kept = colon.is_some()
+            && HeaderName::from_bytes(name).is_ok()
+            && HeaderValue::from_bytes(&value[1..]).is_ok();
+        let names = |field: &[u8]| {
+            name.windows(field.len())
+                .any(|part| part.eq_ignore_ascii_case(field))
+        };
+        if !kept && FRAMING.into_iter().any(names) {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Clone, Copy)]
 struct HeaderIndices {
     name: (usize, usize),
@@ -818,5 +884,111 @@ mod viper_content_length_tests {
             assert_eq!(failure(fields).as_deref(), Some(invalid), "{fields:?}");
         }
         assert_eq!(failure("content-length: 1\r\ncontent-length: 1\r\n"), None);
+    }
+}
+
+// VIPER-PATCH(head-field-drop): fork tests of a head whose bad field lines
+// are dropped, and of the ones that still fail it.
+#[cfg(test)]
+mod viper_head_field_drop_tests {
+    use super::*;
+
+    /// The fields of a head of `lines`, or `None` when it is refused.
+    fn fields(lines: &[u8], ignore: bool) -> Option<HeaderMap> {
+        let mut buf = BytesMut::from(&b"HTTP/1.1 200 OK\r\n"[..]);
+        buf.extend_from_slice(lines);
+        buf.extend_from_slice(b"x-last: 1\r\n\r\n");
+        let (mut cached, mut method, mut informational) = (None, Some(Method::GET), None);
+        let mut config = httparse::ParserConfig::default();
+        config.ignore_invalid_headers_in_responses(ignore);
+        let ctx = ParseContext {
+            cached_headers: &mut cached,
+            req_method: &mut method,
+            h1_parser_config: &config,
+            h1_max_headers: None,
+            h09_responses: false,
+            on_informational: &mut informational,
+        };
+        let parsed = Client::parse(&mut buf, ctx).ok()?;
+        let parsed = parsed.expect("a complete head");
+        assert!(buf.is_empty(), "the whole head is read");
+        Some(parsed.head.headers)
+    }
+
+    fn controls() -> impl Iterator<Item = u8> {
+        (1..=0x1f)
+            .chain([0x7f])
+            .filter(|b| !matches!(b, b'\t' | b'\n' | b'\r'))
+    }
+
+    #[test]
+    fn a_control_character_drops_its_field_alone() {
+        for byte in controls() {
+            for line in [
+                [b"x-bad: a", &[byte][..], b"b\r\n"].concat(),
+                [b"x-b", &[byte][..], b"ad: a\r\n"].concat(),
+            ] {
+                let lines = [b"x-first: 1\r\n", &line[..]].concat();
+                let kept = fields(&lines, true).expect("the head parses");
+                assert_eq!(kept.len(), 2, "{byte:#x}");
+                assert!(kept.contains_key("x-first") && kept.contains_key("x-last"));
+                assert!(fields(&lines, false).is_none(), "{byte:#x} by default");
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_without_a_colon_is_dropped_alone() {
+        let kept = fields(b"x-first: 13\nZYX\r\n", true).expect("the head parses");
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept["x-first"], "13");
+    }
+
+    #[test]
+    fn a_nul_a_bare_cr_and_a_folded_line_fail_the_head() {
+        for lines in [
+            &b"x-bad: a\0b\r\n"[..],
+            b"x-bad: a\rb\r\n",
+            b"x-bad: a\x01b\rc\r\n",
+            b"x-bad: a\r\n b\r\n",
+            b"x-bad: a\n\tb\r\n",
+            b" x-bad: a\r\n",
+        ] {
+            assert!(fields(lines, true).is_none(), "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_dropped_framing_field_fails_the_head() {
+        for lines in [
+            &b"content-length: 5\x01\r\n"[..],
+            b"Content-Length : 5\r\n",
+            b"\x01content-length: 5\r\n",
+            b"content-length 5\r\n",
+            b"Transfer-Encoding: chunked\x0b\r\n",
+            b"transfer-encoding\x01: chunked\r\n",
+        ] {
+            assert!(fields(lines, true).is_none(), "{lines:?}");
+        }
+        let lines = b"content-length: 5\r\nx-content-length: 6\r\nx-bad: \x01\r\n";
+        let kept = fields(lines, true).expect("a framing field that parses is kept");
+        assert_eq!(kept.len(), 3);
+    }
+
+    #[test]
+    fn an_incomplete_head_waits_for_the_rest() {
+        let mut buf = BytesMut::from(&b"HTTP/1.1 200 OK\r\nx-bad: \x01\r\nx-"[..]);
+        let (mut cached, mut method, mut informational) = (None, Some(Method::GET), None);
+        let mut config = httparse::ParserConfig::default();
+        config.ignore_invalid_headers_in_responses(true);
+        let ctx = ParseContext {
+            cached_headers: &mut cached,
+            req_method: &mut method,
+            h1_parser_config: &config,
+            h1_max_headers: None,
+            h09_responses: false,
+            on_informational: &mut informational,
+        };
+        assert!(matches!(Client::parse(&mut buf, ctx), Ok(None)));
     }
 }
